@@ -665,7 +665,7 @@ const Coop = {
 
     if (!this.transport.connected) return;
     const count = this.getPlayerCount();
-    const minInterval = count <= 1 ? 2000 : (this.transport.activeChannel === 'mqtt_relay' ? 95 : 66);
+    const minInterval = count <= 1 ? 2000 : ((this.transport.activeChannel === 'mqtt_relay' || this.transport.activeChannel === 'vercel_relay') ? 100 : 66);
     if (now - this._netLastSentAt < minInterval) return;
     this._netLastSentAt = now;
 
@@ -863,7 +863,7 @@ const Coop = {
       ? 'переподкл...'
       : (this._netStatusState === 'error'
         ? 'ошибка сети'
-        : (this.transport?.activeChannel === 'webrtc_p2p' ? 'P2P' : (this.transport?.activeChannel === 'custom_ws' ? 'WS' : 'WSS')));
+        : (this.transport?.activeChannel === 'webrtc_p2p' ? 'P2P' : (this.transport?.activeChannel === 'custom_ws' ? 'WS' : (this.transport?.activeChannel === 'vercel_relay' ? 'HTTPS' : 'WSS'))));
     this._netPillEl.textContent = `${code} · ${count} игр.${pingTxt} · ${chTxt}`;
   },
 

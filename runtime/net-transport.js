@@ -2,10 +2,11 @@
 // Self-contained multi-transport networking engine (0 external CDNs, 0 API keys).
 // Designed to work across restrictive mobile ISPs (RF / Belarus, MTS / Beeline / Megafon / Tele2):
 //   1. Custom WebSocket Relay (server/relay-server.js or any wss:// endpoint)
-//   2. Port-443-first MQTT 3.1.1 over WSS with SUBACK + self-echo verification & LWT (Last Will)
-//   3. Dual-beacon Host signaling on Port 443: WebTorrent WSS trackers + ntfy.sh pure HTTPS/WSS (no MQTT headers)
-//   4. PeerJS Cloud WebSocket signaling fallback
-// Upgrades to direct WebRTC DataChannels whenever NAT permits, or stays on AES-GCM encrypted WSS relay.
+//   2. Same-Origin Vercel HTTPS Relay (/api/relay + Upstash Redis — 100% immune to MQTT & CGNAT blocks)
+//   3. Port-443-first MQTT 3.1.1 over WSS with SUBACK + self-echo verification & LWT (Last Will)
+//   4. Dual-beacon Host signaling on Port 443: WebTorrent WSS trackers + ntfy.sh pure HTTPS/WSS
+//   5. PeerJS Cloud WebSocket signaling fallback
+// Upgrades to direct WebRTC DataChannels whenever NAT permits, or stays on AES-GCM encrypted HTTPS/WSS relay.
 
 (function () {
   'use strict';
@@ -72,6 +73,14 @@
     CUSTOM_RELAY_FAILED: {
       title: 'Свой релей-сервер недоступен',
       msg: 'Не удалось подключиться к customRelayUrl из config.json. Проверьте адрес, SSL (wss://) и что сервер запущен.'
+    },
+    VERCEL_RELAY_NOT_CONFIGURED: {
+      title: 'На Vercel не подключена база Redis',
+      msg: 'Откройте Vercel Dashboard → ваш проект → Storage → Create Database → Upstash Redis (Free) → Connect to Project и передеплойте сайт.'
+    },
+    VERCEL_RELAY_FAILED: {
+      title: 'HTTPS-релей (/api/relay) недоступен',
+      msg: 'Локальный серверный маршрут /api/relay не ответил. Переключаемся на резервные каналы.'
     },
     NAT_BLOCKED: {
       title: 'Жёсткий мобильный NAT',
@@ -450,19 +459,219 @@
     }
   }
 
+  class VercelHttpRelayClient {
+    constructor(opts = {}) {
+      this.url = String(opts.url || '/api/relay');
+      this.room = String(opts.room || '');
+      this.peerId = String(opts.peerId || '');
+      this.cryptoKey = opts.cryptoKey || null;
+      this.getPollIntervalMs = typeof opts.getPollIntervalMs === 'function' ? opts.getPollIntervalMs : (() => 120);
+      this.onPacket = typeof opts.onPacket === 'function' ? opts.onPacket : (() => {});
+      this.onDrop = typeof opts.onDrop === 'function' ? opts.onDrop : (() => {});
+
+      this.connected = false;
+      this.mode = 'redis';
+      this._closed = false;
+      this._cursor = -1;
+      this._outQueue = [];
+      this._inFlight = false;
+      this._pendingFlush = false;
+      this._pollTimer = null;
+      this._lastSyncAt = 0;
+      this._consecutiveErrors = 0;
+    }
+
+    async probe(timeoutMs = 2800) {
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, timeoutMs) : null;
+      try {
+        const res = await fetch(this.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          signal: ctrl ? ctrl.signal : undefined,
+          body: JSON.stringify({ action: 'probe' })
+        });
+        let data = null;
+        try { data = await res.json(); } catch (_) {}
+        if (!res.ok || !data?.ok) {
+          const err = new Error(data?.msg || `HTTP ${res.status}`);
+          err.code = data?.code || (res.status === 404 ? 'NOT_DEPLOYED' : 'HTTP_ERROR');
+          err.status = res.status;
+          throw err;
+        }
+        this.mode = data.mode || 'redis';
+        return data;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    async start() {
+      this._closed = false;
+      await this.probe(3000);
+      this.connected = true;
+      this._cursor = -1;
+      await this._syncNow();
+      this._scheduleNext();
+      return true;
+    }
+
+    async send(to, wireObj, urgent = false) {
+      if (this._closed || !this.connected) return false;
+      const enc = await encryptJson(wireObj, this.cryptoKey);
+      if (this._closed || !this.connected) return false;
+      this._outQueue.push({ to: to || '*', data: enc });
+      if (this._outQueue.length > 48) {
+        this._outQueue.splice(0, this._outQueue.length - 48);
+      }
+      if (this._inFlight) {
+        this._pendingFlush = true;
+        return true;
+      }
+      const elapsed = Date.now() - this._lastSyncAt;
+      if (urgent || elapsed >= 75) {
+        this._clearPollTimer();
+        this._syncNow();
+      } else {
+        this._scheduleNext(Math.max(15, 75 - elapsed));
+      }
+      return true;
+    }
+
+    sendBeaconEncrypted(encStr) {
+      if (!encStr) return;
+      const payload = JSON.stringify({
+        action: 'sync',
+        room: this.room,
+        peerId: this.peerId,
+        cursor: -1,
+        out: [{ to: '*', data: encStr }]
+      });
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+          const blob = new Blob([payload], { type: 'application/json' });
+          if (navigator.sendBeacon(this.url, blob)) return;
+        }
+      } catch (_) {}
+      try {
+        fetch(this.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          keepalive: true,
+          body: payload
+        }).catch(() => {});
+      } catch (_) {}
+    }
+
+    _clearPollTimer() {
+      if (this._pollTimer) {
+        clearTimeout(this._pollTimer);
+        this._pollTimer = null;
+      }
+    }
+
+    _scheduleNext(customDelayMs = null) {
+      this._clearPollTimer();
+      if (this._closed || !this.connected) return;
+      const delay = customDelayMs !== null ? customDelayMs : Math.max(85, Number(this.getPollIntervalMs()) || 120);
+      this._pollTimer = setTimeout(() => {
+        this._pollTimer = null;
+        if (!this._closed && this.connected) this._syncNow();
+      }, delay);
+    }
+
+    async _syncNow() {
+      if (this._closed) return;
+      if (this._inFlight) {
+        this._pendingFlush = true;
+        return;
+      }
+      this._inFlight = true;
+      this._pendingFlush = false;
+      this._lastSyncAt = Date.now();
+      const batch = this._outQueue.splice(0, 32);
+
+      const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 5000) : null;
+      try {
+        const res = await fetch(this.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          signal: ctrl ? ctrl.signal : undefined,
+          body: JSON.stringify({
+            action: 'sync',
+            room: this.room,
+            peerId: this.peerId,
+            cursor: this._cursor,
+            out: batch
+          })
+        });
+        let data = null;
+        try { data = await res.json(); } catch (_) {}
+        if (!res.ok || !data?.ok) {
+          throw new Error(data?.msg || `HTTP ${res.status}`);
+        }
+        this._consecutiveErrors = 0;
+        if (typeof data.cursor === 'number' && data.cursor > this._cursor) {
+          this._cursor = data.cursor;
+        }
+        if (Array.isArray(data.messages) && !this._closed) {
+          for (let i = 0; i < data.messages.length; i++) {
+            try {
+              const msg = await decryptJson(data.messages[i], this.cryptoKey);
+              if (msg && !this._closed) this.onPacket(msg);
+            } catch (_) {}
+          }
+        }
+      } catch (err) {
+        // Requeue unsent outbound packets at front (bounded)
+        if (batch.length && !this._closed) {
+          this._outQueue = batch.concat(this._outQueue).slice(-48);
+        }
+        this._consecutiveErrors += 1;
+        if (this._consecutiveErrors >= 5 && this.connected && !this._closed) {
+          this.connected = false;
+          this.onDrop(err);
+        }
+      } finally {
+        if (timer) clearTimeout(timer);
+        this._inFlight = false;
+        if (!this._closed && this.connected) {
+          if (this._pendingFlush || this._outQueue.length > 0) {
+            this._syncNow();
+          } else {
+            this._scheduleNext();
+          }
+        }
+      }
+    }
+
+    close() {
+      this._closed = true;
+      this.connected = false;
+      this._clearPollTimer();
+      this._outQueue = [];
+    }
+  }
+
   class NetworkCoopTransport {
     constructor(opts = {}) {
       this.appId = String(opts.appId || DEFAULT_APP_ID);
       this.gameVersion = String(opts.gameVersion || '1.0.0');
       this.maxPlayers = Math.max(2, Math.min(12, Number(opts.maxPlayers) || DEFAULT_MAX_PLAYERS));
       this.customRelayUrl = String(opts.customRelayUrl || '').trim();
+      this.vercelRelayUrl = String(opts.vercelRelayUrl !== undefined ? opts.vercelRelayUrl : '/api/relay').trim();
       this.mqttBrokers = Array.isArray(opts.mqttBrokers) && opts.mqttBrokers.length ? opts.mqttBrokers : DEFAULT_MQTT_BROKERS;
       this.btTrackers = Array.isArray(opts.btTrackers) && opts.btTrackers.length ? opts.btTrackers : DEFAULT_BT_TRACKERS;
       this.ntfyOrigin = String(opts.ntfyOrigin || DEFAULT_NTFY_ORIGIN).replace(/\/+$/, '');
       this.peerJsUrl = String(opts.peerJsUrl || DEFAULT_PEERJS_HOST).trim();
       this.iceServers = Array.isArray(opts.iceServers) && opts.iceServers.length ? opts.iceServers : DEFAULT_ICE_SERVERS;
+      const onHttpOrigin = (typeof window !== 'undefined' && /^https?:$/i.test(window.location?.protocol || ''));
       this.enabledTransports = {
         customWs: opts.enableCustomWs !== false,
+        vercelRelay: (opts.enableVercelRelay !== false) && onHttpOrigin,
         mqtt: opts.enableMqtt !== false,
         webrtc: opts.enableWebrtc !== false,
         btTrackers: opts.enableBtTrackers !== false,
@@ -473,7 +682,7 @@
       this.isHostFlag = false;
       this.localPlayerId = 'host';
       this.roomCode = '';
-      this.activeChannel = 'none'; // 'custom_ws' | 'webrtc_p2p' | 'mqtt_relay'
+      this.activeChannel = 'none'; // 'custom_ws' | 'vercel_relay' | 'webrtc_p2p' | 'mqtt_relay'
       this.activeEndpoint = '';
       this.connected = false;
       this.rttMs = null;
@@ -486,6 +695,8 @@
 
       // Primary sockets & dual-beacon signaling sockets (Port 443)
       this._wsRelay = null;
+      this._vercelRelay = null;
+      this._preEncryptedBye = '';
       this._mqtt = null;
       this._btWs = null;
       this._ntfyWs = null;
@@ -649,6 +860,12 @@
       this._localColor = profile.color || '#38bdf8';
       this._localDevice = profile.device || 'pc';
       this._cryptoKey = await deriveRoomKey(`${this.appId}:${this.roomCode}:v1`);
+      this._preEncryptedBye = await encryptJson({
+        kind: 'net:bye',
+        from: this.localPlayerId,
+        to: '*',
+        nonce: `bye_${this.localPlayerId}_${randomCode(6)}`
+      }, this._cryptoKey).catch(() => '');
 
       this._emitStatus('connecting', 'Подбираем самый надёжный сервер связи...');
       const ok = await this._connectBestSignaling(true, 0);
@@ -695,6 +912,12 @@
       this._localColor = profile.color || '#fbbf24';
       this._localDevice = profile.device || 'pc';
       this._cryptoKey = await deriveRoomKey(`${this.appId}:${this.roomCode}:v1`);
+      this._preEncryptedBye = await encryptJson({
+        kind: 'net:bye',
+        from: this.localPlayerId,
+        to: '*',
+        nonce: `bye_${this.localPlayerId}_${randomCode(6)}`
+      }, this._cryptoKey).catch(() => '');
       this._hostReplyReceived = false;
 
       const totalBrokers = (this.enabledTransports.mqtt && Array.isArray(this.mqttBrokers)) ? this.mqttBrokers.length : 0;
@@ -772,6 +995,36 @@
           if (e && e.fatal) { this.disconnect(); throw e.err; }
           if (e && e.err) lastRejectErr = e.err;
           else this._logDiag('warn', 'CUSTOM_RELAY_FAILED', e?.message || String(e), this.customRelayUrl);
+          this._closeSocketsOnly();
+        }
+      }
+
+      // Phase A2: Same-origin Vercel HTTPS Relay (/api/relay)
+      if (this.enabledTransports.vercelRelay && this.vercelRelayUrl) {
+        this._emitStatus('connecting', `Подключение к HTTPS-релею (${this.vercelRelayUrl})...`);
+        try {
+          await this._openVercelRelay(false);
+          this.activeChannel = 'vercel_relay';
+          this.activeEndpoint = this.vercelRelayUrl;
+          anyEndpointConnected = true;
+          this._logDiag('ok', 'VERCEL_RELAY_OK', `Connected to same-origin HTTPS relay (${this._vercelRelay?.mode || 'redis'})`, this.vercelRelayUrl);
+          if (this.enabledTransports.webrtc) {
+            this._startWebRtcOfferTo('host').catch(() => {});
+          }
+          await attemptJoinHandshake(5500, false);
+          this.connected = true;
+          this._bindUnload();
+          this._startKeepalive();
+          this._emitStatus('connected', `Подключено к ${this.roomCode} (${this.activeEndpoint})`);
+          return { roomCode: this.roomCode, playerId: this.localPlayerId, channel: this.activeChannel, endpoint: this.activeEndpoint };
+        } catch (e) {
+          if (e && e.fatal) { this.disconnect(); throw e.err; }
+          if (e && e.err) lastRejectErr = e.err;
+          else if (e?.code === 'VERCEL_RELAY_NOT_CONFIGURED') {
+            this._logDiag('warn', 'VERCEL_RELAY_NOT_CONFIGURED', e?.message || 'Redis not connected', this.vercelRelayUrl);
+          } else {
+            this._logDiag('warn', 'VERCEL_RELAY_FAILED', e?.message || String(e), this.vercelRelayUrl);
+          }
           this._closeSocketsOnly();
         }
       }
@@ -967,6 +1220,35 @@
       }
     }
 
+    async _openVercelRelay(asHost) {
+      if (this._vercelRelay) {
+        try { this._vercelRelay.close(); } catch (_) {}
+        this._vercelRelay = null;
+      }
+      const client = new VercelHttpRelayClient({
+        url: this.vercelRelayUrl,
+        room: this.roomCode,
+        peerId: this.localPlayerId,
+        cryptoKey: this._cryptoKey,
+        getPollIntervalMs: () => {
+          if (this.isHostFlag && this._hostPeers.size === 0) return 900;
+          if (this._hasAnyOpenDc() && (!this.isHostFlag || this._pcs.size >= this._hostPeers.size)) return 2500;
+          return 105;
+        },
+        onPacket: (msg) => this._handleWirePacket(msg),
+        onDrop: (err) => {
+          if (!this._manualClose && this.connected && this.activeChannel === 'vercel_relay') {
+            this._logDiag('warn', 'CONNECTION_DROPPED', err?.message || 'Vercel relay sync failed', this.vercelRelayUrl);
+            this._emitStatus('reconnecting', ERROR_META.CONNECTION_DROPPED.msg);
+            this._scheduleReconnect();
+          }
+        }
+      });
+      await client.start();
+      this._vercelRelay = client;
+      return client;
+    }
+
     async _connectBestSignaling(asHost, startBrokerIdx = 0) {
       if (this.enabledTransports.customWs && this.customRelayUrl) {
         try {
@@ -977,6 +1259,22 @@
           return true;
         } catch (e) {
           this._logDiag('warn', 'CUSTOM_RELAY_FAILED', e?.message || String(e), this.customRelayUrl);
+        }
+      }
+
+      if (this.enabledTransports.vercelRelay && this.vercelRelayUrl) {
+        try {
+          await this._openVercelRelay(asHost);
+          this.activeChannel = 'vercel_relay';
+          this.activeEndpoint = this.vercelRelayUrl;
+          this._logDiag('ok', 'VERCEL_RELAY_OK', `Connected to same-origin HTTPS relay (${this._vercelRelay?.mode || 'redis'})`, this.vercelRelayUrl);
+          return true;
+        } catch (e) {
+          if (e?.code === 'VERCEL_RELAY_NOT_CONFIGURED') {
+            this._logDiag('warn', 'VERCEL_RELAY_NOT_CONFIGURED', e?.message || 'Redis not connected', this.vercelRelayUrl);
+          } else {
+            this._logDiag('warn', 'VERCEL_RELAY_FAILED', e?.message || String(e), this.vercelRelayUrl);
+          }
         }
       }
 
@@ -1397,9 +1695,17 @@
         };
         dc.onclose = () => {
           entry.ready = false;
-          if (!this._manualClose && this.activeChannel === 'webrtc_p2p' && this._mqtt?.connected) {
-            this.activeChannel = 'mqtt_relay';
-            this._logDiag('warn', 'NAT_BLOCKED', `P2P channel closed (${remoteId}), using WSS relay`, this.activeEndpoint);
+          if (!this._manualClose && this.activeChannel === 'webrtc_p2p') {
+            if (this._vercelRelay?.connected) {
+              this.activeChannel = 'vercel_relay';
+              this._logDiag('warn', 'NAT_BLOCKED', `P2P channel closed (${remoteId}), using HTTPS relay`, this.activeEndpoint);
+            } else if (this._wsRelay?.readyState === WebSocket.OPEN) {
+              this.activeChannel = 'custom_ws';
+              this._logDiag('warn', 'NAT_BLOCKED', `P2P channel closed (${remoteId}), using WS relay`, this.activeEndpoint);
+            } else if (this._mqtt?.connected) {
+              this.activeChannel = 'mqtt_relay';
+              this._logDiag('warn', 'NAT_BLOCKED', `P2P channel closed (${remoteId}), using WSS relay`, this.activeEndpoint);
+            }
           }
         };
       };
@@ -1412,7 +1718,7 @@
 
       pc.onicecandidate = (ev) => {
         if (!ev.candidate) return;
-        if (this._mqtt?.connected) {
+        if (this._mqtt?.connected || this._wsRelay?.readyState === WebSocket.OPEN || this._vercelRelay?.connected) {
           this._sendRaw({
             kind: 'net:rtc_ice',
             from: this.localPlayerId,
@@ -1612,7 +1918,16 @@
         } catch (_) {}
       }
 
-      // Path 3: encrypted MQTT-over-WSS relay
+      // Path 3: Same-origin Vercel HTTPS relay (/api/relay)
+      if (this._vercelRelay && this._vercelRelay.connected) {
+        try {
+          const isUrgent = wireObj.kind !== 'game' || (wireObj.event && wireObj.event !== 'coop:pstate' && wireObj.event !== 'coop:hb');
+          await this._vercelRelay.send(wireObj.to || '*', wireObj, isUrgent);
+          return;
+        } catch (_) {}
+      }
+
+      // Path 4: encrypted MQTT-over-WSS relay
       if (this._mqtt && this._mqtt.connected) {
         try {
           const enc = await encryptJson(wireObj, this._cryptoKey);
@@ -1663,6 +1978,7 @@
 
     _closeSocketsOnly() {
       if (this._wsRelay) { try { this._wsRelay.close(); } catch (_) {} this._wsRelay = null; }
+      if (this._vercelRelay) { try { this._vercelRelay.close(); } catch (_) {} this._vercelRelay = null; }
       if (this._mqtt) { try { this._mqtt.close(); } catch (_) {} this._mqtt = null; }
       if (this._btWs) { try { this._btWs.close(); } catch (_) {} this._btWs = null; }
       if (this._ntfyWs) { try { this._ntfyWs.close(); } catch (_) {} this._ntfyWs = null; }
@@ -1681,6 +1997,9 @@
 
     disconnect(skipBye = false) {
       if (this.connected && !skipBye) {
+        if (this._vercelRelay && this._vercelRelay.connected && this._preEncryptedBye) {
+          try { this._vercelRelay.sendBeaconEncrypted(this._preEncryptedBye); } catch (_) {}
+        }
         try { this._sendRaw({ kind: 'net:bye', from: this.localPlayerId, to: '*' }); } catch (_) {}
       }
       this._manualClose = true;
