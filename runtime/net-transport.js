@@ -1,12 +1,11 @@
 // net-transport.js
 // Self-contained multi-transport networking engine (0 external CDNs, 0 API keys).
-// Supports:
+// Designed to work across restrictive mobile ISPs (RF / Belarus, MTS / Beeline / Megafon / Tele2):
 //   1. Custom WebSocket Relay (server/relay-server.js or any wss:// endpoint)
-//   2. MQTT 3.1.1 over WSS with SUBACK + self-echo probe & LWT (Last Will) -> WebRTC P2P signaling & encrypted WSS relay
-//   3. WebTorrent WSS Tracker signaling (pure JSON) -> independent WebRTC P2P discovery pool
-//   4. PeerJS Cloud WebSocket signaling (pure JSON) -> independent fallback signaling
-// Uses WebRTC DataChannels for low-latency P2P when NAT allows, with seamless fallback to
-// AES-GCM-encrypted MQTT-WSS relay for strict mobile CGNAT networks (RF / Belarus).
+//   2. Port-443-first MQTT 3.1.1 over WSS with SUBACK + self-echo verification & LWT (Last Will)
+//   3. Dual-beacon Host signaling on Port 443: WebTorrent WSS trackers + ntfy.sh pure HTTPS/WSS (no MQTT headers)
+//   4. PeerJS Cloud WebSocket signaling fallback
+// Upgrades to direct WebRTC DataChannels whenever NAT permits, or stays on AES-GCM encrypted WSS relay.
 
 (function () {
   'use strict';
@@ -15,7 +14,10 @@
   const DEFAULT_APP_ID = 'coal2d-game';
   const DEFAULT_MAX_PLAYERS = 4;
 
+  // Port 443 brokers come FIRST so Home Wi-Fi and strict Mobile CGNAT (which blocks 8084/8884/8081) hit the exact same endpoint!
   const DEFAULT_MQTT_BROKERS = [
+    'wss://mqtt.eclipseprojects.io:443/mqtt',
+    'wss://test.mosquitto.org:443/mqtt',
     'wss://broker.hivemq.com:8884/mqtt',
     'wss://broker.emqx.io:8084/mqtt',
     'wss://test.mosquitto.org:8081',
@@ -28,12 +30,14 @@
     'wss://tracker.files.fm:7073/announce'
   ];
 
+  const DEFAULT_NTFY_ORIGIN = 'https://ntfy.sh';
   const DEFAULT_PEERJS_HOST = 'wss://0.peerjs.com/peerjs';
 
   const DEFAULT_ICE_SERVERS = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun.cloudflare.com:3478' }
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:stun.relay.metered.ca:80' }
   ];
 
   const ERROR_META = {
@@ -57,6 +61,10 @@
       title: 'Резервный трекер недоступен',
       msg: 'Резервный WebTorrent-сигналинг не ответил.'
     },
+    NTFY_FAILED: {
+      title: 'HTTPS-сигналинг недоступен',
+      msg: 'Резервный канал ntfy (443) не ответил.'
+    },
     PEERJS_FAILED: {
       title: 'PeerJS недоступен',
       msg: 'Сигнальный сервер PeerJS не ответил или сбросил соединение.'
@@ -67,7 +75,7 @@
     },
     NAT_BLOCKED: {
       title: 'Жёсткий мобильный NAT',
-      msg: 'Прямое P2P-соединение (WebRTC) заблокировано сетью. Переключились на защищённый релей (WSS).'
+      msg: 'Прямое P2P-соединение (WebRTC) заблокировано сетью. Используем защищённый релей (WSS).'
     },
     HANDSHAKE_TIMEOUT: {
       title: 'Таймаут подключения',
@@ -75,7 +83,7 @@
     },
     ROOM_NOT_FOUND: {
       title: 'Комната не найдена',
-      msg: 'Комната с таким кодом не найдена на серверах — возможно, хост уже вышел или в коде опечатка.'
+      msg: 'Комната с таким кодом не найдена на серверах — возможно, хост вышел, либо оператор блокирует прямое P2P без TURN.'
     },
     ROOM_FULL: {
       title: 'Комната заполнена',
@@ -155,7 +163,18 @@
     return out.join('');
   }
 
-  // AES-GCM room encryption helper (keeps payloads private on public MQTT/BT brokers)
+  function stableAlphaHash(str) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+      h2 = Math.imul(h2 ^ (c + i * 17), 2246822507) >>> 0;
+    }
+    return (h1.toString(36) + h2.toString(36)).replace(/[^a-z0-9]/gi, '').slice(0, 16);
+  }
+
+  // AES-GCM room encryption helper (keeps payloads private on public brokers/relays)
   async function deriveRoomKey(secret) {
     if (!window.crypto?.subtle) return null;
     try {
@@ -253,7 +272,7 @@
       this.onClose = null;
     }
 
-    connect(timeoutMs = 4500) {
+    connect(timeoutMs = 4200) {
       return new Promise((resolve, reject) => {
         let settled = false;
         const done = (ok, err) => {
@@ -276,7 +295,7 @@
         this.ws.onopen = () => {
           const proto = mqttStr('MQTT');
           const hasWill = !!(this.willTopic && this.willMessage);
-          const flags = 0x02 | (hasWill ? 0x04 : 0x00); // clean session + optional LWT (QoS 0, retain 0)
+          const flags = 0x02 | (hasWill ? 0x04 : 0x00);
           const kaHi = (this.keepAliveSec >> 8) & 0xff;
           const kaLo = this.keepAliveSec & 0xff;
           const rest = new Uint8Array([4, flags, kaHi, kaLo]);
@@ -344,7 +363,7 @@
           } else if (onConnack) {
             onConnack(false, new Error(`CONNACK rejected (${body[1]})`));
           }
-        } else if (type === 3) { // PUBLISH (QoS 0/1/2)
+        } else if (type === 3) { // PUBLISH
           if (body.length < 2) continue;
           const qos = (fixedHeader >> 1) & 0x03;
           const tLen = (body[0] << 8) | body[1];
@@ -370,7 +389,7 @@
       }
     }
 
-    subscribe(topic, timeoutMs = 3000) {
+    subscribe(topic, timeoutMs = 2800) {
       if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
         return Promise.reject(new Error('Not connected'));
       }
@@ -399,7 +418,7 @@
       if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
       const body = mqttConcat(mqttStr(topic), utf8Encode(String(str)));
       try {
-        this.ws.send(mqttPacket(0x30, body)); // QoS 0
+        this.ws.send(mqttPacket(0x30, body));
         return true;
       } catch (_) {
         return false;
@@ -439,6 +458,7 @@
       this.customRelayUrl = String(opts.customRelayUrl || '').trim();
       this.mqttBrokers = Array.isArray(opts.mqttBrokers) && opts.mqttBrokers.length ? opts.mqttBrokers : DEFAULT_MQTT_BROKERS;
       this.btTrackers = Array.isArray(opts.btTrackers) && opts.btTrackers.length ? opts.btTrackers : DEFAULT_BT_TRACKERS;
+      this.ntfyOrigin = String(opts.ntfyOrigin || DEFAULT_NTFY_ORIGIN).replace(/\/+$/, '');
       this.peerJsUrl = String(opts.peerJsUrl || DEFAULT_PEERJS_HOST).trim();
       this.iceServers = Array.isArray(opts.iceServers) && opts.iceServers.length ? opts.iceServers : DEFAULT_ICE_SERVERS;
       this.enabledTransports = {
@@ -446,6 +466,7 @@
         mqtt: opts.enableMqtt !== false,
         webrtc: opts.enableWebrtc !== false,
         btTrackers: opts.enableBtTrackers !== false,
+        ntfy: opts.enableNtfy !== false,
         peerJs: opts.enablePeerJs !== false
       };
 
@@ -463,13 +484,17 @@
       this._diagnostics = [];
       this._cryptoKey = null;
 
-      // Underlying sockets & peer links
+      // Primary sockets & dual-beacon signaling sockets (Port 443)
       this._wsRelay = null;
       this._mqtt = null;
       this._btWs = null;
+      this._ntfyWs = null;
       this._peerJsWs = null;
+      this._beaconWtWs = null;
+      this._beaconNtfyWs = null;
       this._pcs = new Map(); // remoteId -> { pc, dc, ready }
-      this._hostPeers = new Set(); // tracked by host
+      this._dcOpenCallbacks = [];
+      this._hostPeers = new Set();
       this._seenNonces = new Set();
       this._pingTimer = null;
       this._heartbeatTimer = null;
@@ -500,7 +525,7 @@
       const entry = {
         ts: Date.now(),
         time: new Date().toLocaleTimeString(),
-        level, // 'info' | 'ok' | 'warn' | 'error'
+        level,
         code,
         title: meta.title,
         message: meta.msg,
@@ -520,7 +545,7 @@
 
     _emitStatus(status, text = '') {
       const info = {
-        status, // 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'error'
+        status,
         text,
         channel: this.activeChannel,
         endpoint: this.activeEndpoint,
@@ -572,6 +597,10 @@
       return `${this.appId}/r/${this.roomCode}`;
     }
 
+    _ntfyTopic() {
+      return `c2d_${stableAlphaHash(`${this.appId}:${this.roomCode}:sig`)}`;
+    }
+
     _bindUnload() {
       if (this._unloadBound || typeof window === 'undefined') return;
       this._unloadBound = true;
@@ -584,6 +613,22 @@
       this._unloadBound = false;
       window.removeEventListener('pagehide', this._onPageHide);
       window.removeEventListener('beforeunload', this._onPageHide);
+    }
+
+    // Host quietly keeps Port-443 WebTorrent + ntfy signaling listeners open in parallel
+    // so mobile guests whose ISP blocks MQTT ports/headers can still find & join via Port 443 WebRTC!
+    _startHostBeacons() {
+      if (!this.isHostFlag || !this.enabledTransports.webrtc) return;
+      if (this.enabledTransports.btTrackers && !this._beaconWtWs && !this._btWs && this.btTrackers[0]) {
+        this._openWebTorrentTracker(this.btTrackers[0], true).then((ws) => {
+          this._beaconWtWs = ws;
+        }).catch(() => {});
+      }
+      if (this.enabledTransports.ntfy && !this._beaconNtfyWs && !this._ntfyWs) {
+        this._openNtfySignaling(true).then((ws) => {
+          this._beaconNtfyWs = ws;
+        }).catch(() => {});
+      }
     }
 
     async hostRoom(profile = {}) {
@@ -605,7 +650,7 @@
       this._localDevice = profile.device || 'pc';
       this._cryptoKey = await deriveRoomKey(`${this.appId}:${this.roomCode}:v1`);
 
-      this._emitStatus('connecting', 'Проверяем доступность серверов связи...');
+      this._emitStatus('connecting', 'Подбираем самый надёжный сервер связи...');
       const ok = await this._connectBestSignaling(true, 0);
       if (!ok) {
         const err = this._logDiag('error', 'ALL_RELAYS_UNREACHABLE', 'All configured endpoints failed');
@@ -615,6 +660,7 @@
       this.connected = true;
       this._bindUnload();
       this._startKeepalive();
+      this._startHostBeacons();
       this._emitStatus('connected', `Комната ${this.roomCode} открыта (${this.activeEndpoint || this.activeChannel})`);
       return {
         roomCode: this.roomCode,
@@ -651,20 +697,22 @@
       this._cryptoKey = await deriveRoomKey(`${this.appId}:${this.roomCode}:v1`);
       this._hostReplyReceived = false;
 
-      // Try custom relay / WebTorrent / PeerJS / each working MQTT broker sequentially so Host & Client
-      // always match even if one ISP routes to HiveMQ and the other to EMQX or Mosquitto.
       const totalBrokers = (this.enabledTransports.mqtt && Array.isArray(this.mqttBrokers)) ? this.mqttBrokers.length : 0;
       let anyEndpointConnected = false;
       let lastRejectErr = null;
 
-      // Helper to perform a short handshake attempt on the currently connected signaling channel
-      const attemptJoinHandshake = (waitMs) => new Promise((resolve, reject) => {
+      const attemptJoinHandshake = (waitMs, waitForDcFirst = false) => new Promise((resolve, reject) => {
         let done = false;
+        let dcWaitCb = null;
         const finish = (isOk, errObj, fatal = false) => {
           if (done) return;
           done = true;
           clearTimeout(timer);
           clearInterval(retry);
+          if (dcWaitCb) {
+            const idx = this._dcOpenCallbacks.indexOf(dcWaitCb);
+            if (idx >= 0) this._dcOpenCallbacks.splice(idx, 1);
+          }
           this._pendingHostAuth = null;
           if (isOk) resolve(true);
           else reject({ err: errObj, fatal });
@@ -674,6 +722,7 @@
           reject: (codeId, detail) => finish(false, this._logDiag('error', codeId, detail, this.activeEndpoint), true)
         };
         const sendJoin = () => {
+          if (waitForDcFirst && !this._hasAnyOpenDc()) return;
           this._sendRaw({
             kind: 'net:join_req',
             from: this.localPlayerId,
@@ -688,18 +737,23 @@
             }
           });
         };
+        dcWaitCb = () => { if (!this._hostReplyReceived) sendJoin(); };
+        this._dcOpenCallbacks.push(dcWaitCb);
         sendJoin();
         const retry = setInterval(() => {
           if (!this._hostReplyReceived) sendJoin();
-        }, 950);
+        }, 850);
         const timer = setTimeout(() => {
           if (!this._hostReplyReceived) {
-            finish(false, this._logDiag('warn', 'ROOM_NOT_FOUND', `No welcome from host in ${Math.round(waitMs / 1000)}s`, this.activeEndpoint), false);
+            const reason = (waitForDcFirst && !this._hasAnyOpenDc())
+              ? `P2P DataChannel did not open in ${Math.round(waitMs / 1000)}s (strict mobile NAT without TURN)`
+              : `No welcome from host in ${Math.round(waitMs / 1000)}s`;
+            finish(false, this._logDiag('warn', 'ROOM_NOT_FOUND', reason, this.activeEndpoint), false);
           }
         }, waitMs);
       });
 
-      // Phase A: Try Custom WS Relay first if configured
+      // Phase A: Custom WS Relay
       if (this.enabledTransports.customWs && this.customRelayUrl) {
         this._emitStatus('connecting', `Подключение к ${this.customRelayUrl}...`);
         try {
@@ -708,7 +762,7 @@
           this.activeEndpoint = this.customRelayUrl;
           anyEndpointConnected = true;
           this._logDiag('ok', 'CUSTOM_RELAY_OK', 'Connected to custom WebSocket relay', this.customRelayUrl);
-          await attemptJoinHandshake(5500);
+          await attemptJoinHandshake(5500, false);
           this.connected = true;
           this._bindUnload();
           this._startKeepalive();
@@ -722,16 +776,16 @@
         }
       }
 
-      // Phase B: Probe each MQTT broker in turn (3.4s handshake per working broker)
+      // Phase B: Probe each working MQTT broker (443-port first!)
       if (totalBrokers > 0) {
         for (let i = 0; i < totalBrokers; i++) {
           const url = this.mqttBrokers[i];
-          this._emitStatus('connecting', `Поиск комнаты ${this.roomCode} (${i + 1}/${totalBrokers})...`);
+          this._emitStatus('connecting', `Поиск комнаты ${this.roomCode} (канал ${i + 1}/${totalBrokers})...`);
           const connectedMqtt = await this._connectSingleMqttBroker(url, false);
           if (!connectedMqtt) continue;
           anyEndpointConnected = true;
           try {
-            await attemptJoinHandshake(3400);
+            await attemptJoinHandshake(3300, false);
             this.connected = true;
             this._bindUnload();
             this._startKeepalive();
@@ -745,20 +799,77 @@
         }
       }
 
-      // Phase C: Fallback to WebTorrent WSS / PeerJS P2P signaling
-      const fallbackOk = await this._connectFallbackSignaling(false);
-      if (fallbackOk) {
-        anyEndpointConnected = true;
-        try {
-          await attemptJoinHandshake(6000);
-          this.connected = true;
-          this._bindUnload();
-          this._startKeepalive();
-          this._emitStatus('connected', `Подключено к ${this.roomCode} (${this.activeChannel})`);
-          return { roomCode: this.roomCode, playerId: this.localPlayerId, channel: this.activeChannel, endpoint: this.activeEndpoint };
-        } catch (e) {
-          if (e && e.fatal) { this.disconnect(); throw e.err; }
-          if (e && e.err) lastRejectErr = e.err;
+      // Phase C: Pure Port-443 HTTPS/WSS WebRTC fallback pool (ntfy.sh -> WebTorrent trackers -> PeerJS)
+      if (this.enabledTransports.webrtc) {
+        // C1: ntfy.sh (pure HTTPS + WSS 443, zero MQTT/tracker signature)
+        if (this.enabledTransports.ntfy) {
+          this._emitStatus('connecting', 'Пробуем HTTPS-канал (порт 443)...');
+          try {
+            await this._openNtfySignaling(false);
+            this.activeChannel = 'webrtc_p2p';
+            this.activeEndpoint = this.ntfyOrigin;
+            anyEndpointConnected = true;
+            this._logDiag('ok', 'NTFY_OK', 'Connected to ntfy HTTPS/WSS signaling (443)', this.ntfyOrigin);
+            await attemptJoinHandshake(6500, true);
+            this.connected = true;
+            this._bindUnload();
+            this._startKeepalive();
+            this._emitStatus('connected', `Подключено P2P (${this.roomCode})`);
+            return { roomCode: this.roomCode, playerId: this.localPlayerId, channel: this.activeChannel, endpoint: this.activeEndpoint };
+          } catch (e) {
+            if (e && e.fatal) { this.disconnect(); throw e.err; }
+            if (e && e.err) lastRejectErr = e.err;
+            else this._logDiag('warn', 'NTFY_FAILED', e?.message || String(e), this.ntfyOrigin);
+            this._closeSocketsOnly();
+          }
+        }
+
+        // C2: WebTorrent WSS trackers (443)
+        if (this.enabledTransports.btTrackers) {
+          for (const url of this.btTrackers) {
+            this._emitStatus('connecting', `Пробуем P2P-трекер (${url.replace(/^wss:\/\//, '')})...`);
+            try {
+              await this._openWebTorrentTracker(url, false);
+              this.activeChannel = 'webrtc_p2p';
+              this.activeEndpoint = url;
+              anyEndpointConnected = true;
+              this._logDiag('ok', 'BT_TRACKER_OK', 'Connected to WebTorrent WSS tracker', url);
+              await attemptJoinHandshake(6500, true);
+              this.connected = true;
+              this._bindUnload();
+              this._startKeepalive();
+              this._emitStatus('connected', `Подключено P2P (${this.roomCode})`);
+              return { roomCode: this.roomCode, playerId: this.localPlayerId, channel: this.activeChannel, endpoint: this.activeEndpoint };
+            } catch (e) {
+              if (e && e.fatal) { this.disconnect(); throw e.err; }
+              if (e && e.err) lastRejectErr = e.err;
+              else this._logDiag('warn', 'BT_TRACKER_FAILED', e?.message || String(e), url);
+              this._closeSocketsOnly();
+            }
+          }
+        }
+
+        // C3: PeerJS Cloud signaling (443)
+        if (this.enabledTransports.peerJs) {
+          this._emitStatus('connecting', 'Пробуем PeerJS P2P...');
+          try {
+            await this._openPeerJsSignaling(false);
+            this.activeChannel = 'webrtc_p2p';
+            this.activeEndpoint = this.peerJsUrl;
+            anyEndpointConnected = true;
+            this._logDiag('ok', 'PEERJS_OK', 'Connected to PeerJS signaling', this.peerJsUrl);
+            await attemptJoinHandshake(6500, true);
+            this.connected = true;
+            this._bindUnload();
+            this._startKeepalive();
+            this._emitStatus('connected', `Подключено P2P (${this.roomCode})`);
+            return { roomCode: this.roomCode, playerId: this.localPlayerId, channel: this.activeChannel, endpoint: this.activeEndpoint };
+          } catch (e) {
+            if (e && e.fatal) { this.disconnect(); throw e.err; }
+            if (e && e.err) lastRejectErr = e.err;
+            else this._logDiag('warn', 'PEERJS_FAILED', e?.message || String(e), this.peerJsUrl);
+            this._closeSocketsOnly();
+          }
         }
       }
 
@@ -769,10 +880,17 @@
         throw err;
       }
       const finalErr = lastRejectErr
-        ? this._logDiag('error', 'ROOM_NOT_FOUND', `Checked all available relays for room ${this.roomCode}`, lastRejectErr.endpoint)
-        : this._logDiag('error', 'ROOM_NOT_FOUND', `Room ${this.roomCode} not found on any broker`);
+        ? this._logDiag('error', 'ROOM_NOT_FOUND', lastRejectErr.detail || `Room ${this.roomCode} unreachable`, lastRejectErr.endpoint)
+        : this._logDiag('error', 'ROOM_NOT_FOUND', `Room ${this.roomCode} not found on any relay`);
       this._emitStatus('error', finalErr.message);
       throw finalErr;
+    }
+
+    _hasAnyOpenDc() {
+      for (const entry of this._pcs.values()) {
+        if (entry?.ready && entry.dc?.readyState === 'open') return true;
+      }
+      return false;
     }
 
     async _connectSingleMqttBroker(url, asHost) {
@@ -790,7 +908,7 @@
           keepAliveSec: 12
         });
 
-        await client.connect(4500);
+        await client.connect(4200);
         client.onMessage = (topic, payload) => {
           if (topic === `${this._topicBase()}/probe`) {
             if (this._probeResolver && payload === this._probeToken) {
@@ -803,9 +921,8 @@
           this._handleMqttMessage(topic, payload);
         };
 
-        await client.subscribe(`${this._topicBase()}/#`, 3000);
+        await client.subscribe(`${this._topicBase()}/#`, 2800);
 
-        // Self-echo verification: confirms the broker actually routes PUBLISH back to subscribers
         this._probeToken = `${this.localPlayerId}_${randomCode(6)}`;
         const echoOk = await new Promise((resolve) => {
           let done = false;
@@ -816,7 +933,7 @@
             if (this._probeResolver) this._probeResolver = null;
             resolve(ok);
           };
-          const t = setTimeout(() => finish(false), 2400);
+          const t = setTimeout(() => finish(false), 2200);
           this._probeResolver = () => finish(true);
           const sent = client.publish(`${this._topicBase()}/probe`, this._probeToken);
           if (!sent) finish(false);
@@ -874,6 +991,18 @@
     }
 
     async _connectFallbackSignaling(asHost) {
+      if (this.enabledTransports.webrtc && this.enabledTransports.ntfy) {
+        try {
+          await this._openNtfySignaling(asHost);
+          this.activeChannel = 'webrtc_p2p';
+          this.activeEndpoint = this.ntfyOrigin;
+          this._logDiag('ok', 'NTFY_OK', 'Connected to ntfy HTTPS/WSS signaling (443)', this.ntfyOrigin);
+          return true;
+        } catch (e) {
+          this._logDiag('warn', 'NTFY_FAILED', e?.message || String(e), this.ntfyOrigin);
+        }
+      }
+
       if (this.enabledTransports.btTrackers && this.enabledTransports.webrtc) {
         for (const url of this.btTrackers) {
           try {
@@ -903,12 +1032,97 @@
       return false;
     }
 
+    async _ntfyPublish(obj) {
+      const topic = this._ntfyTopic();
+      const enc = await encryptJson(obj, this._cryptoKey);
+      await fetch(`${this.ntfyOrigin}/${topic}`, {
+        method: 'POST',
+        body: enc
+      });
+    }
+
+    // Pure Port-443 WebRTC signaling over ntfy.sh (standard HTTPS POST + WebSocket JSON, zero MQTT/torrent headers)
+    _openNtfySignaling(asHost) {
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const topic = this._ntfyTopic();
+        const wsUrl = `${this.ntfyOrigin.replace(/^http/, 'ws')}/${topic}/ws`;
+        const timer = setTimeout(() => {
+          if (!settled) { settled = true; try { ws.close(); } catch (_) {} reject(new Error('Timeout (4500ms)')); }
+        }, 4500);
+
+        let ws;
+        try { ws = new WebSocket(wsUrl); } catch (e) { clearTimeout(timer); return reject(e); }
+
+        ws.onopen = async () => {
+          settled = true;
+          clearTimeout(timer);
+          if (!asHost && typeof RTCPeerConnection !== 'undefined') {
+            try {
+              this._ntfyWs = ws;
+              const entry = this._createPeerConnection('host', true, (pkt) => this._ntfyPublish(pkt));
+              entry.pc.onicecandidate = (ev) => {
+                if (ev.candidate) {
+                  this._ntfyPublish({ kind: 'net:rtc_ice', from: this.localPlayerId, to: 'host', candidate: ev.candidate }).catch(() => {});
+                }
+              };
+              const offer = await entry.pc.createOffer();
+              await entry.pc.setLocalDescription(offer);
+              await this._ntfyPublish({
+                kind: 'net:rtc_offer',
+                from: this.localPlayerId,
+                to: 'host',
+                sdp: entry.pc.localDescription
+              });
+            } catch (_) {}
+          }
+          resolve(ws);
+        };
+
+        ws.onmessage = async (ev) => {
+          try {
+            const frame = JSON.parse(ev.data);
+            if (frame?.event !== 'message' || typeof frame.message !== 'string') return;
+            const msg = await decryptJson(frame.message, this._cryptoKey);
+            if (!msg || typeof msg !== 'object') return;
+            if (msg.from === this.localPlayerId) return;
+            if (msg.to && msg.to !== '*' && msg.to !== this.localPlayerId) return;
+            if (msg.kind === 'net:rtc_offer' && this.isHostFlag) {
+              const entry = this._createPeerConnection(msg.from, false);
+              entry.pc.onicecandidate = (iceEv) => {
+                if (iceEv.candidate) {
+                  this._ntfyPublish({ kind: 'net:rtc_ice', from: 'host', to: msg.from, candidate: iceEv.candidate }).catch(() => {});
+                }
+              };
+              await entry.pc.setRemoteDescription(msg.sdp);
+              const ans = await entry.pc.createAnswer();
+              await entry.pc.setLocalDescription(ans);
+              await this._ntfyPublish({ kind: 'net:rtc_answer', from: 'host', to: msg.from, sdp: entry.pc.localDescription });
+            } else if (msg.kind === 'net:rtc_answer') {
+              const entry = this._pcs.get(msg.from);
+              if (entry) await entry.pc.setRemoteDescription(msg.sdp);
+            } else if (msg.kind === 'net:rtc_ice' && msg.candidate) {
+              const entry = this._pcs.get(msg.from);
+              if (entry) await entry.pc.addIceCandidate(msg.candidate);
+            }
+          } catch (_) {}
+        };
+
+        ws.onerror = () => {
+          if (!settled) { settled = true; clearTimeout(timer); reject(new Error('WebSocket error')); }
+        };
+        ws.onclose = () => {
+          if (!settled) { settled = true; clearTimeout(timer); reject(new Error('Closed')); }
+        };
+      });
+    }
+
     _openCustomRelay(url) {
       return new Promise((resolve, reject) => {
         let settled = false;
         const timer = setTimeout(() => {
-          if (!settled) { settled = true; try { ws.close(); } catch (_) {} reject(new Error('Timeout (5500ms)')); }
-        }, 5500);
+          if (!settled) { settled = true; try { ws.close(); } catch (_) {} reject(new Error('Timeout (5000ms)')); }
+        }, 5000);
         let ws;
         try { ws = new WebSocket(url); } catch (e) { clearTimeout(timer); return reject(e); }
         ws.onopen = () => {
@@ -952,40 +1166,57 @@
       return new Promise((resolve, reject) => {
         let settled = false;
         const timer = setTimeout(() => {
-          if (!settled) { settled = true; try { ws.close(); } catch (_) {} reject(new Error('Timeout (5000ms)')); }
-        }, 5000);
+          if (!settled) { settled = true; try { ws.close(); } catch (_) {} reject(new Error('Timeout (4500ms)')); }
+        }, 4500);
         let ws;
         try { ws = new WebSocket(url); } catch (e) { clearTimeout(timer); return reject(e); }
         const infoHash = toHex20(`${this.appId}:${this.roomCode}`);
-        const peerId = toHex20(this.localPlayerId);
+        const peerId = toHex20(`${this.localPlayerId}:${randomCode(4)}`);
+        let reannounceTimer = null;
+
+        const sendAnnounce = async () => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          const payload = {
+            action: 'announce',
+            info_hash: infoHash,
+            peer_id: peerId,
+            numwant: asHost ? this.maxPlayers : 4,
+            uploaded: 0,
+            downloaded: 0,
+            left: asHost ? 0 : 1
+          };
+          if (!asHost && typeof RTCPeerConnection !== 'undefined' && !this._hasAnyOpenDc()) {
+            const offerId = randomCode(10);
+            const pcObj = this._createPeerConnection('host', true);
+            this._pcs.set(offerId, pcObj);
+            const offer = await pcObj.pc.createOffer();
+            await pcObj.pc.setLocalDescription(offer);
+            await new Promise(r => {
+              if (pcObj.pc.iceGatheringState === 'complete') return r();
+              const done = () => { pcObj.pc.removeEventListener('icegatheringstatechange', onCh); r(); };
+              const onCh = () => { if (pcObj.pc.iceGatheringState === 'complete') done(); };
+              pcObj.pc.addEventListener('icegatheringstatechange', onCh);
+              setTimeout(done, 900);
+            });
+            payload.offers = [{ offer_id: offerId, offer: { type: 'offer', sdp: pcObj.pc.localDescription.sdp } }];
+          }
+          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
+        };
+
         ws.onopen = async () => {
           try {
-            this._btWs = ws;
-            const payload = {
-              action: 'announce',
-              info_hash: infoHash,
-              peer_id: peerId,
-              numwant: asHost ? this.maxPlayers : 4,
-              uploaded: 0,
-              downloaded: 0,
-              left: asHost ? 0 : 1
-            };
-            if (!asHost && typeof RTCPeerConnection !== 'undefined') {
-              const offerId = randomCode(10);
-              const pcObj = this._createPeerConnection('host', true);
-              this._pcs.set(offerId, pcObj);
-              const offer = await pcObj.pc.createOffer();
-              await pcObj.pc.setLocalDescription(offer);
-              await new Promise(r => {
-                if (pcObj.pc.iceGatheringState === 'complete') return r();
-                const done = () => { pcObj.pc.removeEventListener('icegatheringstatechange', onCh); r(); };
-                const onCh = () => { if (pcObj.pc.iceGatheringState === 'complete') done(); };
-                pcObj.pc.addEventListener('icegatheringstatechange', onCh);
-                setTimeout(done, 1100);
-              });
-              payload.offers = [{ offer_id: offerId, offer: { type: 'offer', sdp: pcObj.pc.localDescription.sdp } }];
+            if (!asHost) this._btWs = ws;
+            await sendAnnounce();
+            if (!asHost) {
+              reannounceTimer = setInterval(() => {
+                if (this._hasAnyOpenDc() || ws.readyState !== WebSocket.OPEN) {
+                  clearInterval(reannounceTimer);
+                  reannounceTimer = null;
+                  return;
+                }
+                sendAnnounce().catch(() => {});
+              }, 2200);
             }
-            ws.send(JSON.stringify(payload));
             settled = true;
             clearTimeout(timer);
             resolve(ws);
@@ -993,6 +1224,7 @@
             if (!settled) { settled = true; clearTimeout(timer); reject(err); }
           }
         };
+
         ws.onmessage = async (ev) => {
           try {
             const msg = JSON.parse(ev.data);
@@ -1002,6 +1234,13 @@
               await pcObj.pc.setRemoteDescription(msg.offer);
               const ans = await pcObj.pc.createAnswer();
               await pcObj.pc.setLocalDescription(ans);
+              await new Promise(r => {
+                if (pcObj.pc.iceGatheringState === 'complete') return r();
+                const done = () => { pcObj.pc.removeEventListener('icegatheringstatechange', onCh); r(); };
+                const onCh = () => { if (pcObj.pc.iceGatheringState === 'complete') done(); };
+                pcObj.pc.addEventListener('icegatheringstatechange', onCh);
+                setTimeout(done, 900);
+              });
               ws.send(JSON.stringify({
                 action: 'announce',
                 info_hash: infoHash,
@@ -1012,14 +1251,18 @@
               }));
             } else if (msg.answer && msg.offer_id && this._pcs.has(msg.offer_id)) {
               const pcObj = this._pcs.get(msg.offer_id);
-              await pcObj.pc.setRemoteDescription(msg.answer);
+              if (pcObj.pc.signalingState === 'have-local-offer') {
+                await pcObj.pc.setRemoteDescription(msg.answer);
+              }
             }
           } catch (_) {}
         };
         ws.onerror = () => {
+          if (reannounceTimer) { clearInterval(reannounceTimer); reannounceTimer = null; }
           if (!settled) { settled = true; clearTimeout(timer); reject(new Error('WebSocket error')); }
         };
         ws.onclose = () => {
+          if (reannounceTimer) { clearInterval(reannounceTimer); reannounceTimer = null; }
           if (!settled) { settled = true; clearTimeout(timer); reject(new Error('Closed')); }
         };
       });
@@ -1033,8 +1276,8 @@
         const hostPeerId = `${prefix}host`;
         const url = `${this.peerJsUrl}?key=peerjs&id=${encodeURIComponent(myPeerId)}&token=${randomCode(6)}&version=1.5.4`;
         const timer = setTimeout(() => {
-          if (!settled) { settled = true; try { ws.close(); } catch (_) {} reject(new Error('Timeout (5000ms)')); }
-        }, 5000);
+          if (!settled) { settled = true; try { ws.close(); } catch (_) {} reject(new Error('Timeout (4500ms)')); }
+        }, 4500);
         let ws;
         try { ws = new WebSocket(url); } catch (e) { clearTimeout(timer); return reject(e); }
         ws.onopen = () => {
@@ -1122,7 +1365,7 @@
 
     _createPeerConnection(remoteId, isInitiator) {
       const existing = this._pcs.get(remoteId);
-      if (existing) {
+      if (existing && remoteId === 'host') {
         try { existing.pc.close(); } catch (_) {}
       }
       const pc = new RTCPeerConnection({ iceServers: this.iceServers });
@@ -1133,13 +1376,22 @@
         entry.dc = dc;
         dc.onopen = () => {
           entry.ready = true;
-          this.activeChannel = 'webrtc_p2p';
+          if (!this._mqtt?.connected && !this._wsRelay) {
+            this.activeChannel = 'webrtc_p2p';
+          } else {
+            this.activeChannel = 'webrtc_p2p';
+          }
           this._logDiag('ok', 'WEBRTC_P2P_OK', `Direct P2P DataChannel open with ${remoteId}`, this.activeEndpoint);
           this._emitStatus('connected', `Прямое P2P соединение (${this.roomCode})`);
+          const cbs = this._dcOpenCallbacks.slice();
+          cbs.forEach(fn => { try { fn(remoteId); } catch (_) {} });
         };
         dc.onmessage = (ev) => {
           try {
             const wire = JSON.parse(ev.data);
+            if (wire && wire.from && wire.from !== this.localPlayerId && !this._pcs.has(wire.from)) {
+              this._pcs.set(wire.from, entry);
+            }
             this._handleWirePacket(wire);
           } catch (_) {}
         };
@@ -1173,7 +1425,7 @@
       pc.oniceconnectionstatechange = () => {
         if (pc.iceConnectionState === 'failed') {
           entry.ready = false;
-          this._logDiag('warn', 'NAT_BLOCKED', `ICE failed with ${remoteId}, staying on WSS relay`, this.activeEndpoint);
+          this._logDiag('warn', 'NAT_BLOCKED', `ICE failed with ${remoteId}`, this.activeEndpoint);
         }
       };
 
@@ -1313,7 +1565,9 @@
       const entry = this._pcs.get(peerId);
       if (entry) {
         try { entry.pc.close(); } catch (_) {}
-        this._pcs.delete(peerId);
+        for (const [k, v] of Array.from(this._pcs.entries())) {
+          if (v === entry) this._pcs.delete(k);
+        }
       }
       if (typeof this._onPeerLeave === 'function') this._onPeerLeave(peerId);
     }
@@ -1335,9 +1589,12 @@
           try { entry.dc.send(str); deliveredP2P = true; } catch (_) {}
         }
       } else if (this._pcs.size > 0) {
+        const sentEntries = new Set();
         let allOpen = true;
         this._pcs.forEach((entry) => {
+          if (sentEntries.has(entry)) return;
           if (entry.ready && entry.dc?.readyState === 'open') {
+            sentEntries.add(entry);
             try { entry.dc.send(str); deliveredP2P = true; } catch (_) { allOpen = false; }
           } else {
             allOpen = false;
@@ -1387,6 +1644,7 @@
         const ok = await this._connectBestSignaling(this.isHostFlag, 0);
         if (ok) {
           this.connected = true;
+          if (this.isHostFlag) this._startHostBeacons();
           this._emitStatus('connected', `Связь восстановлена (${this.activeEndpoint || this.activeChannel})`);
           if (!this.isHostFlag) {
             this._sendRaw({ kind: 'game', from: this.localPlayerId, to: 'host', event: 'coop:sync_req', payload: { id: this.localPlayerId } });
@@ -1407,9 +1665,18 @@
       if (this._wsRelay) { try { this._wsRelay.close(); } catch (_) {} this._wsRelay = null; }
       if (this._mqtt) { try { this._mqtt.close(); } catch (_) {} this._mqtt = null; }
       if (this._btWs) { try { this._btWs.close(); } catch (_) {} this._btWs = null; }
+      if (this._ntfyWs) { try { this._ntfyWs.close(); } catch (_) {} this._ntfyWs = null; }
       if (this._peerJsWs) { try { this._peerJsWs.close(); } catch (_) {} this._peerJsWs = null; }
-      this._pcs.forEach(entry => { try { entry.pc.close(); } catch (_) {} });
+      if (this._beaconWtWs) { try { this._beaconWtWs.close(); } catch (_) {} this._beaconWtWs = null; }
+      if (this._beaconNtfyWs) { try { this._beaconNtfyWs.close(); } catch (_) {} this._beaconNtfyWs = null; }
+      const closedPcs = new Set();
+      this._pcs.forEach(entry => {
+        if (closedPcs.has(entry)) return;
+        closedPcs.add(entry);
+        try { entry.pc.close(); } catch (_) {}
+      });
       this._pcs.clear();
+      this._dcOpenCallbacks = [];
     }
 
     disconnect(skipBye = false) {
@@ -1437,6 +1704,7 @@
     defaults: {
       mqttBrokers: DEFAULT_MQTT_BROKERS,
       btTrackers: DEFAULT_BT_TRACKERS,
+      ntfyOrigin: DEFAULT_NTFY_ORIGIN,
       peerJsUrl: DEFAULT_PEERJS_HOST,
       iceServers: DEFAULT_ICE_SERVERS
     }
