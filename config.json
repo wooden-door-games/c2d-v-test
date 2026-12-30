@@ -1,0 +1,13 @@
+{
+  "title": "IDK-3",
+  "version": "1.0.0",
+  "appId": "idk-3",
+  "allowCoop": true,
+  "maxPlayers": 4,
+  "customRelayUrl": "",
+  "enableCustomWs": true,
+  "enableMqtt": true,
+  "enableWebrtc": true,
+  "enableBtTrackers": true,
+  "enablePeerJs": true
+}
