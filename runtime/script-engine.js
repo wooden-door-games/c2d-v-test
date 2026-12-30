@@ -897,18 +897,18 @@ const ScriptEngine = {
       return (prev === '.' || prev === ':') ? m : fn(m);
     };
     const rules = [
-      [/\bwhile(?=\s|\()([^\n]+?)(?<![A-Za-z0-9_.:])do\b/g, (m, cond, offset, full) => {
+      [/\bwhile(?=\s|\()([^\n]*?[^A-Za-z0-9_.:\n])do\b/g, (m, cond, offset, full) => {
         const prev = offset > 0 ? full[offset - 1] : '';
         return (prev === '.' || prev === ':') ? m : `while (${cond.trim()}) {`;
       }],
       [/\brepeat\b/g, noDot(() => 'do {')],
       [/\buntil\s+([^\n]+)/g, '} while (!($1));'],
       [/\belse\b(?![ \t]+if\b)/g, noDot(() => '} else {')],
-      [/\belseif(?=\s|\()([^\n]+?)(?<![A-Za-z0-9_.:])then\b/g, (m, cond, offset, full) => {
+      [/\belseif(?=\s|\()([^\n]*?[^A-Za-z0-9_.:\n])then\b/g, (m, cond, offset, full) => {
         const prev = offset > 0 ? full[offset - 1] : '';
         return (prev === '.' || prev === ':') ? m : `} else if (${cond.trim()}) {`;
       }],
-      [/\bif(?=\s|\()([^\n]+?)(?<![A-Za-z0-9_.:])then\b/g, (m, cond, offset, full) => {
+      [/\bif(?=\s|\()([^\n]*?[^A-Za-z0-9_.:\n])then\b/g, (m, cond, offset, full) => {
         const prev = offset > 0 ? full[offset - 1] : '';
         return (prev === '.' || prev === ':') ? m : `if (${cond.trim()}) {`;
       }],
