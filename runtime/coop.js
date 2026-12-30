@@ -28,6 +28,10 @@ const Coop = {
   netMode: false,
   _netSyncTimer: null,
   _netUnsub: null,
+  _netStatusUnsub: null,
+  _netLastSentAt: 0,
+  _netStatusState: 'connected',
+  _recentlyLeftPeers: new Map(),
   _netPillEl: null,
   _netOnHostLeft: null,
   _netOnKicked: null,
@@ -497,9 +501,25 @@ const Coop = {
     };
     this.players.set(localId, localRec);
     this._applyRecordToEngine(localRec);
+    this._recentlyLeftPeers.clear();
+    this._netLastSentAt = 0;
+    this._netStatusState = 'connected';
     this.initChatSession();
     this._ensureNetPill();
     this._updateNetPill();
+
+    if (localId !== 'host') {
+      this._ensureRemotePlayer('host', { name: 'Host', isHost: true, color: '#38bdf8' });
+    }
+
+    if (this._netStatusUnsub) { try { this._netStatusUnsub(); } catch (_) {} }
+    if (typeof netTransport.onStatus === 'function') {
+      this._netStatusUnsub = netTransport.onStatus((info) => {
+        if (!this.active || !this.netMode) return;
+        this._netStatusState = info?.status || 'connected';
+        this._updateNetPill();
+      });
+    }
 
     // Wire host peer admission/removal
     netTransport.onPeerEvents({
@@ -507,6 +527,7 @@ const Coop = {
         if (!this.active || !this.netMode) return;
         const pid = profile?.id;
         if (!pid || pid === localId) return;
+        this._recentlyLeftPeers.delete(pid);
         this._ensureRemotePlayer(pid, profile);
         this._postSystemChat(`${profile.name || 'Игрок'} присоединился к комнате.`);
         this._broadcastFullSync(pid);
@@ -517,7 +538,7 @@ const Coop = {
         if (!this.active || !this.netMode) return;
         const rec = this.players.get(pid);
         if (rec && rec.connected) {
-          this.disconnectPeer(pid);
+          this.disconnectPeer(pid, { silentKick: true });
           this._updateNetPill();
         }
       }
@@ -529,7 +550,7 @@ const Coop = {
       this._handleNetEvent(ev, payload);
     });
 
-    // ~15 Hz compact state sync (avoids public broker rate-limits)
+    // Adaptive state sync loop (low rate when solo in room; ~11-15 Hz when players present)
     if (this._netSyncTimer) clearInterval(this._netSyncTimer);
     this._netSyncTimer = setInterval(() => this._sendLocalNetState(), 66);
 
@@ -554,6 +575,10 @@ const Coop = {
   },
 
   _ensureRemotePlayer(pid, meta = {}) {
+    const leftAt = this._recentlyLeftPeers?.get(pid);
+    if (leftAt && (Date.now() - leftAt < 15000)) {
+      return null;
+    }
     if (this.players.has(pid)) {
       const existing = this.players.get(pid);
       existing.connected = true;
@@ -615,7 +640,35 @@ const Coop = {
   },
 
   _sendLocalNetState() {
-    if (!this.active || !this.netMode || !this.transport?.connected) return;
+    if (!this.active || !this.netMode || !this.transport) return;
+    const now = Date.now();
+
+    // Ghost watchdog (12s silence): Host kicks ghost peers; Client exits if Host went dark
+    if (this.activePlayerId === 'host') {
+      this.players.forEach((rec, pid) => {
+        if (pid === 'host' || !rec.connected) return;
+        if (rec.lastSeen && now - rec.lastSeen > 12000) {
+          this.disconnectPeer(pid, { silentKick: true });
+          this.transport?._handlePeerGone?.(pid);
+          this._updateNetPill();
+        }
+      });
+    } else {
+      const hostRec = this.players.get('host');
+      if (hostRec && hostRec.lastSeen && now - hostRec.lastSeen > 12000) {
+        const cb = this._netOnHostLeft;
+        this.stopNetwork();
+        if (typeof cb === 'function') cb('Хост отключился или потерял связь.');
+        return;
+      }
+    }
+
+    if (!this.transport.connected) return;
+    const count = this.getPlayerCount();
+    const minInterval = count <= 1 ? 2000 : (this.transport.activeChannel === 'mqtt_relay' ? 95 : 66);
+    if (now - this._netLastSentAt < minInterval) return;
+    this._netLastSentAt = now;
+
     const localRec = this.players.get(this.activePlayerId);
     if (!localRec) return;
     if (typeof Viewport !== 'undefined' && Viewport.play) {
@@ -631,17 +684,6 @@ const Coop = {
       payload: snap
     });
     this._updateNetPill();
-
-    // Host cleans up ghost peers silent > 28s
-    if (this.activePlayerId === 'host') {
-      const now = Date.now();
-      this.players.forEach((rec, pid) => {
-        if (pid === 'host' || !rec.connected) return;
-        if (rec.lastSeen && now - rec.lastSeen > 28000) {
-          this.disconnectPeer(pid);
-        }
-      });
-    }
   },
 
   _broadcastFullSync(targetId = '*') {
@@ -667,6 +709,7 @@ const Coop = {
   _handleNetEvent(ev, payload) {
     if (ev === 'coop:pstate' && payload?.id && payload.id !== this.activePlayerId) {
       const rec = this._ensureRemotePlayer(payload.id, payload);
+      if (!rec) return;
       rec.lastSeen = Date.now();
       rec.levelId = payload.levelId || rec.levelId;
       rec._netTarget = {
@@ -718,7 +761,7 @@ const Coop = {
       this._updateNetPill();
       return;
     }
-    if (ev === 'coop:hb' && payload?.id) {
+    if (ev === 'coop:hb' && payload?.id && payload.id !== this.activePlayerId) {
       const rec = this.players.get(payload.id);
       if (rec) rec.lastSeen = Date.now();
       return;
@@ -737,7 +780,10 @@ const Coop = {
     }
     if (ev === 'coop:prompt_trig' && payload?.promptId && payload.playerId && payload.playerId !== this.activePlayerId) {
       const rec = this.players.get(payload.playerId);
-      if (rec && payload.levelId) rec.levelId = payload.levelId;
+      if (rec) {
+        rec.lastSeen = Date.now();
+        if (payload.levelId) rec.levelId = payload.levelId;
+      }
       const lvlObj = (typeof Level !== 'undefined' && payload.levelId && Level.data?.levels?.[payload.levelId])
         ? Level.data.levels[payload.levelId]
         : (typeof Level !== 'undefined' ? Level.getCurrentLevel?.() : null);
@@ -748,8 +794,15 @@ const Coop = {
       return;
     }
     if (ev === 'coop:peer_left' && payload?.id && payload.id !== this.activePlayerId) {
+      this._recentlyLeftPeers.set(payload.id, Date.now());
       const rec = this.players.get(payload.id);
-      if (rec) rec.connected = false;
+      if (rec && rec.connected) {
+        rec.connected = false;
+        this._postSystemChat(`${rec.name || 'Игрок'} покинул игру.`);
+      }
+      for (const [promptId, ownerId] of Array.from(this.promptLocks.entries())) {
+        if (ownerId === payload.id) this.promptLocks.delete(promptId);
+      }
       this._updateNetPill();
       return;
     }
@@ -806,7 +859,11 @@ const Coop = {
     const count = this.getPlayerCount();
     const rtt = this.transport?.rttMs;
     const pingTxt = Number.isFinite(rtt) ? ` · ${rtt}мс` : '';
-    const chTxt = this.transport?.activeChannel === 'webrtc_p2p' ? 'P2P' : (this.transport?.activeChannel === 'custom_ws' ? 'WS' : 'WSS');
+    const chTxt = this._netStatusState === 'reconnecting'
+      ? 'переподкл...'
+      : (this._netStatusState === 'error'
+        ? 'ошибка сети'
+        : (this.transport?.activeChannel === 'webrtc_p2p' ? 'P2P' : (this.transport?.activeChannel === 'custom_ws' ? 'WS' : 'WSS')));
     this._netPillEl.textContent = `${code} · ${count} игр.${pingTxt} · ${chTxt}`;
   },
 
@@ -822,6 +879,8 @@ const Coop = {
     if (this._netSyncTimer) { clearInterval(this._netSyncTimer); this._netSyncTimer = null; }
     if (this._netInterpTimer) { clearInterval(this._netInterpTimer); this._netInterpTimer = null; }
     if (this._netUnsub) { try { this._netUnsub(); } catch (_) {} this._netUnsub = null; }
+    if (this._netStatusUnsub) { try { this._netStatusUnsub(); } catch (_) {} this._netStatusUnsub = null; }
+    this._recentlyLeftPeers.clear();
     this.netMode = false;
     if (this._netPillEl) this._netPillEl.classList.add('hidden');
     this.active = false;
@@ -983,7 +1042,7 @@ const Coop = {
   },
 
   // ---------- Disconnect / Reconnect simulation ----------
-  disconnectPeer(playerId = 'peer1') {
+  disconnectPeer(playerId = 'peer1', opts = {}) {
     if (!this.active || playerId === 'host') return false;
     const rec = this.players.get(playerId);
     if (!rec || !rec.connected) return false;
@@ -1002,9 +1061,16 @@ const Coop = {
     }
 
     rec.connected = false;
-    if (this.netMode && this.activePlayerId === 'host' && this.transport?._sendRaw) {
-      this.transport._sendRaw({ kind: 'game', from: 'host', to: playerId, event: 'coop:kick', payload: { targetId: playerId } });
-      this.transport._sendRaw({ kind: 'game', from: 'host', to: '*', event: 'coop:peer_left', payload: { id: playerId } });
+    if (this.netMode) {
+      this._recentlyLeftPeers.set(playerId, Date.now());
+      this.transport?._hostPeers?.delete?.(playerId);
+      this._postSystemChat(`${rec.name || 'Игрок'} отключился.`);
+      if (this.activePlayerId === 'host' && this.transport?._sendRaw) {
+        if (!opts.silentKick) {
+          this.transport._sendRaw({ kind: 'game', from: 'host', to: playerId, event: 'coop:kick', payload: { targetId: playerId } });
+        }
+        this.transport._sendRaw({ kind: 'game', from: 'host', to: '*', event: 'coop:peer_left', payload: { id: playerId } });
+      }
     }
     const recovered = [];
 

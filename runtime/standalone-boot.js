@@ -42,14 +42,14 @@
       };
     }
     if (typeof window.stopPlay === 'undefined') {
-      window.stopPlay = () => {
+      window.stopPlay = (reasonMsg = '', isError = false) => {
         try {
           if (typeof Coop !== 'undefined' && Coop.netMode) Coop.stopNetwork();
           if (typeof Viewport !== 'undefined' && Viewport.stopPlay) Viewport.stopPlay();
           if (typeof RetroMinigameUI !== 'undefined' && RetroMinigameUI.forceStop) RetroMinigameUI.forceStop();
           if (typeof GeneratorMinigameUI !== 'undefined' && GeneratorMinigameUI.forceStop) GeneratorMinigameUI.forceStop();
         } catch (_) {}
-        showLobbyScreen();
+        showLobbyScreen(reasonMsg, isError);
       };
     }
     if (typeof window.AppLog === 'undefined') {
@@ -399,8 +399,8 @@
           name: nick,
           skinId: getSavedSkinId() || localStorage.getItem('coal2d_skin') || null,
           color: '#38bdf8',
-          onHostLeft: (msg) => showLobbyScreen(msg, true),
-          onKicked: (msg) => showLobbyScreen(msg, true)
+          onHostLeft: (msg) => window.stopPlay?.(msg, true),
+          onKicked: (msg) => window.stopPlay?.(msg, true)
         }
       });
       Viewport.render?.();
@@ -439,8 +439,8 @@
           name: nick,
           skinId: getSavedSkinId() || localStorage.getItem('coal2d_skin') || null,
           color: '#fbbf24',
-          onHostLeft: (msg) => showLobbyScreen(msg, true),
-          onKicked: (msg) => showLobbyScreen(msg, true)
+          onHostLeft: (msg) => window.stopPlay?.(msg, true),
+          onKicked: (msg) => window.stopPlay?.(msg, true)
         }
       });
       Viewport.render?.();
