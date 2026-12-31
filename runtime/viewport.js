@@ -328,7 +328,8 @@ transition: {
   _releaseChunkCanvas(cv) {
     if (!cv) return;
     if (!this._canvasPool) this._canvasPool = [];
-    if (this._canvasPool.length < 128) {
+    const maxPool = this._isTouchDevice?.() ? 16 : 128;
+    if (this._canvasPool.length < maxPool) {
       this._canvasPool.push(cv);
     } else {
       cv.width = 0; cv.height = 0;
@@ -641,16 +642,31 @@ transition: {
 
   _getInventoryLayout(viewW, viewH, count) {
     const safeCount = Math.max(1, count || 1);
-    const maxSlot = 54;
-    const minSlot = 38;
+    const isTouch = !!(this._isTouchDevice && this._isTouchDevice());
+    const isNarrow = viewW < 640;
+    const maxSlot = (isTouch && isNarrow) ? 44 : 54;
+    const minSlot = (isTouch && isNarrow) ? 32 : 38;
     const gap = viewW < 460 ? 5 : 8;
-    const sidePad = 20;
+    const sidePad = (isTouch && viewW < 520) ? 18 : 20;
     const fitSlot = Math.floor((viewW - sidePad - (safeCount - 1) * gap) / safeCount);
     const slotW = Math.max(minSlot, Math.min(maxSlot, fitSlot));
     const totalW = safeCount * slotW + (safeCount - 1) * gap;
-    const bottomMargin = (this._isTouchDevice() && viewW < 640) ? 14 : 16;
+    let safeBottom = 0;
+    if (isTouch && typeof getComputedStyle === 'function' && document.documentElement) {
+      try {
+        if (this._safeBottomCache == null) {
+          const probe = document.createElement('div');
+          probe.style.cssText = 'position:fixed;bottom:0;height:env(safe-area-inset-bottom,0px);width:0;pointer-events:none;visibility:hidden;';
+          document.body.appendChild(probe);
+          this._safeBottomCache = Math.max(0, Math.round(probe.getBoundingClientRect().height || 0));
+          probe.remove();
+        }
+        safeBottom = this._safeBottomCache;
+      } catch (_) {}
+    }
+    const bottomMargin = (isTouch ? (isNarrow ? 18 : 16) : 16) + safeBottom;
     const startX = (viewW - totalW) / 2;
-    const startY = viewH - slotW - bottomMargin;
+    const startY = Math.max(58, viewH - slotW - bottomMargin);
     return { slotW, gap, totalW, startX, startY, bottomMargin };
   },
 
@@ -2386,7 +2402,22 @@ p.x = customPos ? customPos.x : (spawn?.x || 0);
     if (pCfg.walkSoundId) {
       const it = Level.data.audio.find(a => a.id === pCfg.walkSoundId);
       if (it?.dataUrl) {
-        p.walkSound = new Howl({ src: [it.dataUrl], loop: true, volume: Math.max(0, Math.min(1, (pCfg.walkSoundVolume ?? 0.8) * charVol)), rate: pCfg.walkSoundPitch || 1.0 });
+        p.walkSound = new Howl({
+          src: [it.dataUrl],
+          loop: true,
+          html5: false,
+          volume: Math.max(0, Math.min(1, (pCfg.walkSoundVolume ?? 0.8) * charVol)),
+          rate: pCfg.walkSoundPitch || 1.0,
+          onplayerror: () => {
+            try {
+              p.walkSound?.once?.('unlock', () => {
+                if (this.mode === 'play' && p.moving) {
+                  try { p.walkSound.play(); } catch (_) {}
+                }
+              });
+            } catch (_) {}
+          }
+        });
       }
     }
     if (typeof GameMenu !== 'undefined' && GameMenu.onPlayStart) GameMenu.onPlayStart();
@@ -6521,8 +6552,14 @@ p.x = customPos ? customPos.x : (spawn?.x || 0);
       const by1 = Math.ceil(cl.maxY + shadowPad + 4);
       const bwW = Math.max(1, bx1 - bx0);
       const bwH = Math.max(1, by1 - by0);
-      let tierScale = hasSmooth ? (zoom <= 1.5 ? 2 : (zoom <= 3.5 ? 4 : (zoom <= 7.5 ? 8 : 16))) : baseTierScale;
-      while (tierScale > 1 && Math.max(bwW, bwH) * tierScale > 4096) tierScale >>= 1;
+      const isMobileMem = !!(this._isTouchDevice && this._isTouchDevice());
+      const maxDim = isMobileMem ? 1536 : 4096;
+      let tierScale = hasSmooth
+        ? (isMobileMem ? (zoom <= 1.2 ? 1 : 2) : (zoom <= 1.5 ? 2 : (zoom <= 3.5 ? 4 : (zoom <= 7.5 ? 8 : 16))))
+        : (isMobileMem ? Math.min(2, baseTierScale) : baseTierScale);
+      while (tierScale > 1 && (Math.max(bwW, bwH) * tierScale > maxDim || (bwW * tierScale) * (bwH * tierScale) > (isMobileMem ? 2097152 : 16777216))) {
+        tierScale >>= 1;
+      }
 
       const cellKey = cl.keyStr || `${cl.gx},${cl.gy}`;
       const cacheKey = `${sc.levelId}|${bandId}|${cellKey}|s${tierScale}|${fx ? 'L' : 'U'}`;
@@ -6546,10 +6583,27 @@ p.x = customPos ? customPos.x : (spawn?.x || 0);
         if (entry && entry.itemSig === itemSig) {
           entry.checkedVer = checkedVer;
         } else {
-          const pxW = bwW * tierScale, pxH = bwH * tierScale;
+          const pxW = Math.max(1, Math.round(bwW * tierScale));
+          const pxH = Math.max(1, Math.round(bwH * tierScale));
           let cv = entry ? entry.cv : this._getChunkCanvas(pxW, pxH);
           if (cv.width !== pxW || cv.height !== pxH) { cv.width = pxW; cv.height = pxH; }
           const cx = cv.getContext('2d');
+          if (!cx) {
+            // Mobile Safari canvas memory limit fallback: draw items directly without caching
+            if (!entry) { cv.width = 0; cv.height = 0; }
+            for (let i = 0; i < items.length; i++) {
+              const o = items[i].o;
+              if (o.type === 'sign') {
+                this.drawSignObject(c, o, zoom, true);
+              } else {
+                c.save();
+                if (fx && o.castShadow !== false) FX.applyShadow(c, o, zoom, fxLights);
+                this.drawSpriteObject(c, o, zoom, true);
+                c.restore();
+              }
+            }
+            return;
+          }
           cx.setTransform(1, 0, 0, 1, 0, 0);
           cx.clearRect(0, 0, pxW, pxH);
           cx.save();
@@ -6571,7 +6625,8 @@ p.x = customPos ? customPos.x : (spawn?.x || 0);
           cx.restore();
 
           if (!entry) {
-            if (this._chunkBitmaps.size >= 384) {
+            const maxChunks = isMobileMem ? 56 : 384;
+            while (this._chunkBitmaps.size >= maxChunks) {
               const oldestKey = this._chunkBitmaps.keys().next().value;
               const oldest = this._chunkBitmaps.get(oldestKey);
               if (oldest && oldest.cv) this._releaseChunkCanvas(oldest.cv);
@@ -8309,7 +8364,9 @@ p.x = customPos ? customPos.x : (spawn?.x || 0);
     if (prep._dl && prep._dl.isSideView === isSideView) return prep._dl;
     if (prep._dl && prep._dl.dispose) prep._dl.dispose();
     const CHUNK = 512;
-    const SCALE = 2; // 2x обеспечивает точные пиксели даже для рёбер с дробью 0.5px
+    const isMobileMem = !!(this._isTouchDevice && this._isTouchDevice());
+    const SCALE = isMobileMem ? 1 : 2; // 1x on mobile cuts canvas RAM 4x (prevents Safari null getContext)
+    const MAX_DL_CHUNKS = isMobileMem ? 40 : 160;
     const PAD = 1;   // 1 world-unit перехлёст между чанками убирает чёрные полосы/щели на швах при дробном зуме
 
     const floors = prep.floors.map(f => {
@@ -8386,7 +8443,10 @@ p.x = customPos ? customPos.x : (spawn?.x || 0);
 
     const getChunkCanvas = (buckets, cacheMap, key, drawFn) => {
       let cached = cacheMap.get(key);
-      if (cached !== undefined) return cached;
+      if (cached !== undefined) {
+        if (cached) { cacheMap.delete(key); cacheMap.set(key, cached); }
+        return cached;
+      }
       const b = buckets.get(key);
       if (!b || !b.hasCore) { cacheMap.set(key, null); return null; }
       const x0 = Math.max(b.gx * CHUNK - PAD, Math.floor(b.minX));
@@ -8394,10 +8454,21 @@ p.x = customPos ? customPos.x : (spawn?.x || 0);
       const x1 = Math.min((b.gx + 1) * CHUNK + PAD, Math.ceil(b.maxX));
       const y1 = Math.min((b.gy + 1) * CHUNK + PAD, Math.ceil(b.maxY));
       const bw = Math.max(1, x1 - x0), bh = Math.max(1, y1 - y0);
+      while (cacheMap.size >= MAX_DL_CHUNKS) {
+        const oldestKey = cacheMap.keys().next().value;
+        const oldest = cacheMap.get(oldestKey);
+        if (oldest && oldest.cv) { oldest.cv.width = 0; oldest.cv.height = 0; }
+        cacheMap.delete(oldestKey);
+      }
       const cv = document.createElement('canvas');
-      cv.width = bw * SCALE;
-      cv.height = bh * SCALE;
+      cv.width = Math.max(1, Math.round(bw * SCALE));
+      cv.height = Math.max(1, Math.round(bh * SCALE));
       const cx = cv.getContext('2d');
+      if (!cx) {
+        cv.width = 0; cv.height = 0;
+        cacheMap.set(key, null);
+        return null;
+      }
       cx.scale(SCALE, SCALE);
       cx.translate(-x0, -y0);
       drawFn(cx, b);
@@ -10250,15 +10321,20 @@ p.x = customPos ? customPos.x : (spawn?.x || 0);
           const cv = entry?.cv || document.createElement('canvas');
           if (cv.width !== pw || cv.height !== ph) { cv.width = pw; cv.height = ph; }
           const scx = cv.getContext('2d');
-          scx.setTransform(1, 0, 0, 1, 0, 0);
-          scx.clearRect(0, 0, pw, ph);
-          scx.save();
-          scx.scale(tier, tier);
-          scx.translate(bw * 0.5, bh * 0.5);
-          this._renderSignDirect(scx, o);
-          scx.restore();
-          entry = { key: signKey, cv, bw, bh };
-          this._signBitmapCache.set(o, entry);
+          if (scx) {
+            scx.setTransform(1, 0, 0, 1, 0, 0);
+            scx.clearRect(0, 0, pw, ph);
+            scx.save();
+            scx.scale(tier, tier);
+            scx.translate(bw * 0.5, bh * 0.5);
+            this._renderSignDirect(scx, o);
+            scx.restore();
+            entry = { key: signKey, cv, bw, bh };
+            this._signBitmapCache.set(o, entry);
+          } else {
+            cv.width = 0; cv.height = 0;
+            entry = null;
+          }
         } else {
           entry = null;
         }

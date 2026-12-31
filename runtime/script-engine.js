@@ -4634,17 +4634,28 @@ const ScriptEngine = {
         }
 
         const isOst = Boolean(assetItem.isSoundtrackService);
+        const isIOS = typeof navigator !== 'undefined' && /iPhone|iPad|iPod/i.test(navigator.userAgent || '');
         const startVol = fadeSec > 0 ? 0 : effectiveVol;
         const mountAndPlay = (srcUrl) => {
           if (!srcUrl || typeof Howl === 'undefined') return;
+          let entry = null;
           const h = new Howl({
             src: [srcUrl],
-            html5: isOst,
+            html5: isOst && !isIOS,
             volume: startVol,
             rate,
-            loop: isLoop
+            loop: isLoop,
+            onplayerror: () => {
+              try {
+                h.once('unlock', () => {
+                  try {
+                    if (entry && this._activeScriptSounds?.has(entry) && !entry._fadingOut) h.play();
+                  } catch (_) {}
+                });
+              } catch (_) {}
+            }
           });
-          const entry = {
+          entry = {
             howl: h,
             id: assetItem.id,
             name: assetItem.name,

@@ -153,11 +153,13 @@
         cv.height = Math.round(size * dpr);
         cv.className = 'gen-item-canvas';
         const cx = cv.getContext('2d');
-        cx.scale(dpr, dpr);
-        cx.translate(size / 2, size / 2);
-        const s = Math.min((size - 4) / Math.max(1, sp.w || 32), (size - 4) / Math.max(1, sp.h || 32));
-        drawSpriteContent(cx, sp, (sp.w || 32) * s, (sp.h || 32) * s, 1);
-        return cv;
+        if (cx) {
+          cx.scale(dpr, dpr);
+          cx.translate(size / 2, size / 2);
+          const s = Math.min((size - 4) / Math.max(1, sp.w || 32), (size - 4) / Math.max(1, sp.h || 32));
+          drawSpriteContent(cx, sp, (sp.w || 32) * s, (sp.h || 32) * s, 1);
+          return cv;
+        }
       }
     }
     const badge = document.createElement('div');

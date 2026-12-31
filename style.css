@@ -7202,14 +7202,15 @@ html body .rcrt-confirm-overlay.coop-half-right .rcrt-confirm-card {
 
 /* ================= GENERATOR REPAIR WIDGET (DARK UI WINDOW) ================= */
 #generator-repair-overlay.gen-overlay {
-  position: absolute;
+  position: fixed;
   inset: 0;
   z-index: 935;
   background: rgba(8, 10, 14, 0.56);
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 18px;
+  padding: max(18px, calc(env(safe-area-inset-top, 0px) + 54px)) max(14px, env(safe-area-inset-right, 0px)) max(18px, calc(env(safe-area-inset-bottom, 0px) + 12px)) max(14px, env(safe-area-inset-left, 0px));
+  overflow-y: auto;
   font-family: Inter, "Segoe UI", sans-serif;
   user-select: none;
   box-sizing: border-box;
@@ -9476,8 +9477,8 @@ html[data-theme="light"] .cm-find-match-cur {
 
 html body #gm-root.gm-root {
   position: absolute !important;
-  top: 12px !important;
-  left: 12px !important;
+  top: max(12px, calc(env(safe-area-inset-top, 0px) + 8px)) !important;
+  left: max(12px, calc(env(safe-area-inset-left, 0px) + 8px)) !important;
   z-index: 9590 !important;
   display: flex !important;
   flex-direction: column !important;
@@ -9491,13 +9492,13 @@ html body #gm-root.gm-root {
   pointer-events: none !important;
 }
 html body #gm-root.gm-root.coop-half-left {
-  top: 52px !important;
-  left: 12px !important;
+  top: max(52px, calc(env(safe-area-inset-top, 0px) + 46px)) !important;
+  left: max(12px, calc(env(safe-area-inset-left, 0px) + 8px)) !important;
   right: auto !important;
   max-width: calc(50% - 20px) !important;
 }
 html body #gm-root.gm-root.coop-half-right {
-  top: 52px !important;
+  top: max(52px, calc(env(safe-area-inset-top, 0px) + 46px)) !important;
   left: calc(50% + 12px) !important;
   right: auto !important;
   max-width: calc(50% - 20px) !important;

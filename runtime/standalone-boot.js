@@ -10,6 +10,9 @@
   let _menuMusicHowl = null;
   let _menuMusicTimer = null;
   let _menuUnlockBound = false;
+  let _menuPausedForBlur = false;
+  let _mobileAudioUnlocked = false;
+  let _menuFocusBound = false;
 
   // Minimal safe no-op shims for editor-only globals referenced inside shared runtime files
   function installRuntimeShims() {
@@ -190,10 +193,97 @@
     } catch (_) {}
   }
 
+  function isWindowFocused() {
+    if (document.hidden) return false;
+    if (typeof document.hasFocus === 'function') {
+      return document.hasFocus();
+    }
+    return true;
+  }
+
+  function unlockMobileAudio() {
+    if (typeof Howler !== 'undefined') {
+      try {
+        Howler.autoUnlock = true;
+        if (typeof Howler.mute === 'function') Howler.mute(false);
+      } catch (_) {}
+      const ctx = Howler.ctx;
+      if (ctx) {
+        if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+          try { ctx.resume().catch(() => {}); } catch (_) {}
+        }
+        if (!_mobileAudioUnlocked && ctx.state !== 'closed') {
+          try {
+            const buf = ctx.createBuffer(1, 1, 22050);
+            const src = ctx.createBufferSource();
+            src.buffer = buf;
+            src.connect(ctx.destination);
+            if (src.start) src.start(0);
+            else if (src.noteOn) src.noteOn(0);
+            _mobileAudioUnlocked = true;
+          } catch (_) {}
+        }
+      }
+    }
+    if (!document.body.classList.contains('playing') && !_menuPausedForBlur && isWindowFocused()) {
+      if (_menuMusicHowl && !_menuMusicHowl.playing()) {
+        try {
+          _menuMusicHowl.play();
+          syncMenuMusicVolume();
+        } catch (_) {}
+      }
+    }
+  }
+
+  function bindMenuFocusHandlers() {
+    if (_menuFocusBound) return;
+    _menuFocusBound = true;
+    const pauseForFocusLoss = () => {
+      if (document.body.classList.contains('playing')) return;
+      if (!_menuMusicHowl) return;
+      _menuPausedForBlur = true;
+      try {
+        if (_menuMusicHowl.playing()) _menuMusicHowl.pause();
+        else _menuMusicHowl.volume(0);
+      } catch (_) {}
+    };
+    const resumeForFocusGain = () => {
+      if (document.body.classList.contains('playing')) return;
+      if (document.hidden) return;
+      _menuPausedForBlur = false;
+      if (_menuMusicHowl) {
+        try {
+          if (typeof Howler !== 'undefined' && Howler.ctx && Howler.ctx.state === 'suspended') {
+            Howler.ctx.resume().catch(() => {});
+          }
+          if (!_menuMusicHowl.playing()) _menuMusicHowl.play();
+          syncMenuMusicVolume();
+        } catch (_) {}
+      } else {
+        startMenuMusic();
+      }
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) pauseForFocusLoss();
+      else resumeForFocusGain();
+    });
+    window.addEventListener('blur', pauseForFocusLoss);
+    window.addEventListener('focus', resumeForFocusGain);
+    window.addEventListener('pagehide', pauseForFocusLoss);
+    window.addEventListener('pageshow', resumeForFocusGain);
+  }
+
   function startMenuMusic() {
+    bindMenuFocusHandlers();
+    bindMenuAudioUnlock();
     const track = String(_config.menuMusicTrack || '').trim();
     if (!track || typeof Howl === 'undefined') return;
     if (document.body.classList.contains('playing')) return;
+    if (!isWindowFocused()) {
+      _menuPausedForBlur = true;
+      return;
+    }
+    _menuPausedForBlur = false;
     if (_menuMusicHowl) {
       try {
         if (_menuMusicHowl.playing()) {
@@ -215,6 +305,7 @@
       _menuMusicHowl = new Howl({
         src: [srcUrl],
         loop: true,
+        html5: false,
         volume: targetVol,
         onloaderror: () => {
           try { _menuMusicHowl?.unload(); } catch (_) {}
@@ -225,30 +316,22 @@
         }
       });
       _menuMusicHowl.play();
-      bindMenuAudioUnlock();
     } catch (_) {}
   }
 
   function bindMenuAudioUnlock() {
     if (_menuUnlockBound) return;
     _menuUnlockBound = true;
-    const unlock = () => {
-      if (document.body.classList.contains('playing')) return;
-      try {
-        if (typeof Howler !== 'undefined' && Howler.ctx && Howler.ctx.state === 'suspended') {
-          Howler.ctx.resume().catch(() => {});
-        }
-        if (_menuMusicHowl && !_menuMusicHowl.playing()) {
-          _menuMusicHowl.play();
-          syncMenuMusicVolume();
-        }
-      } catch (_) {}
-    };
+    const unlock = () => unlockMobileAudio();
+    window.addEventListener('touchstart', unlock, { passive: true });
+    window.addEventListener('touchend', unlock, { passive: true });
     window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('click', unlock, { passive: true });
     window.addEventListener('keydown', unlock, { passive: true });
   }
 
   function stopMenuMusic(fadeMs = 320) {
+    _menuPausedForBlur = false;
     if (_menuMusicTimer) { clearTimeout(_menuMusicTimer); _menuMusicTimer = null; }
     if (!_menuMusicHowl) return;
     const h = _menuMusicHowl;
@@ -267,6 +350,11 @@
     } catch (_) {
       try { h.unload(); } catch (__) {}
     }
+  }
+
+  function setSubpanelOpen(isOpen) {
+    if (!_lobbyEl) return;
+    _lobbyEl.classList.toggle('sg-subpanel-open', Boolean(isOpen));
   }
 
   function renderProvidersList() {
@@ -292,12 +380,20 @@
     return details;
   }
 
-  function openDonateModal() {
-    let backdrop = document.getElementById('sg-donate-modal');
+  function closeDonateModal() {
+    const backdrop = document.getElementById('sg-donate-modal');
     if (backdrop) backdrop.remove();
+    if (typeof GameMenu === 'undefined' || !GameMenu.isAnyPanelOpen?.()) {
+      setSubpanelOpen(false);
+    }
+  }
+
+  function openDonateModal() {
+    closeDonateModal();
+    setSubpanelOpen(true);
     const url = String(_config.donationUrl || '').trim();
 
-    backdrop = document.createElement('div');
+    const backdrop = document.createElement('div');
     backdrop.id = 'sg-donate-modal';
     backdrop.className = 'sg-modal-backdrop';
 
@@ -325,7 +421,7 @@
     btnCancel.type = 'button';
     btnCancel.className = 'sg-btn sg-btn-small sg-btn-center';
     btnCancel.textContent = url ? 'Отмена' : 'Закрыть';
-    btnCancel.onclick = () => backdrop.remove();
+    btnCancel.onclick = () => closeDonateModal();
     acts.appendChild(btnCancel);
 
     if (url) {
@@ -337,7 +433,7 @@
       link.style.textDecoration = 'none';
       link.textContent = 'Перейти на DonationAlerts';
       link.onclick = () => {
-        setTimeout(() => backdrop.remove(), 80);
+        setTimeout(() => closeDonateModal(), 80);
       };
       acts.appendChild(link);
     }
@@ -346,7 +442,7 @@
     card.append(head, body);
     backdrop.appendChild(card);
     backdrop.onclick = (e) => {
-      if (e.target === backdrop) backdrop.remove();
+      if (e.target === backdrop) closeDonateModal();
     };
     document.body.appendChild(backdrop);
   }
@@ -672,8 +768,12 @@
 
   function showLobbyScreen(reasonMsg = '', isError = false) {
     document.body.classList.remove('playing');
+    if (typeof GameMenu !== 'undefined' && GameMenu.onPlayStop) {
+      try { GameMenu.onPlayStop(); } catch (_) {}
+    }
     const el = ensureLobbyDom();
     el.classList.remove('hidden');
+    setSubpanelOpen(false);
     if (reasonMsg) showBanner(reasonMsg, isError);
     if (typeof Viewport !== 'undefined' && Viewport.render) {
       try { Viewport.resize?.(); Viewport.render(); } catch (_) {}
@@ -682,6 +782,8 @@
   }
 
   function hideLobbyScreen() {
+    closeDonateModal();
+    setSubpanelOpen(false);
     if (_lobbyEl) _lobbyEl.classList.add('hidden');
     showBanner('', false);
     stopMenuMusic(320);
@@ -721,6 +823,7 @@
   }
 
   function launchSolo() {
+    unlockMobileAudio();
     restorePristineLevelData();
     hideLobbyScreen();
     document.body.classList.add('playing');
@@ -737,6 +840,7 @@
   }
 
   async function launchCoopHost(rawNick) {
+    unlockMobileAudio();
     const nick = rawNick || 'Host';
     saveNick(nick);
     showBanner('', false);
@@ -779,6 +883,7 @@
   }
 
   async function launchCoopJoin(rawCode, rawNick) {
+    unlockMobileAudio();
     const nick = rawNick || 'Player';
     saveNick(nick);
     showBanner('', false);
@@ -846,7 +951,7 @@
           const donateModal = document.getElementById('sg-donate-modal');
           if (donateModal) {
             e.preventDefault();
-            donateModal.remove();
+            closeDonateModal();
             return;
           }
           if (typeof GameMenu !== 'undefined' && GameMenu.isAnyPanelOpen?.()) {
@@ -1025,6 +1130,11 @@
     getConfig: () => ({ ..._config }),
     showLobby: showLobbyScreen,
     syncMenuMusicVolume,
+    unlockMobileAudio,
+    onSubpanelOpen: () => setSubpanelOpen(true),
+    onSubpanelClose: () => {
+      if (!document.getElementById('sg-donate-modal')) setSubpanelOpen(false);
+    },
     launchSolo,
     launchCoopHost,
     launchCoopJoin

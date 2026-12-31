@@ -549,6 +549,7 @@ const FX = {
           const cv = document.createElement('canvas');
           cv.width = CHUNK * SCALE; cv.height = CHUNK * SCALE;
           const bc = cv.getContext('2d');
+          if (!bc) { cv.width = 0; cv.height = 0; cache.chunks.set(key, null); continue; }
           const ox = gx * CHUNK, oy = gy * CHUNK;
           const supportsFilter = 'filter' in bc;
 
@@ -561,6 +562,7 @@ const FX = {
               scratch.width = fullPx; scratch.height = fullPx;
             }
             const scx = scratch.getContext('2d');
+            if (!scx) { cv.width = 0; cv.height = 0; cache.chunks.set(key, null); continue; }
             scx.setTransform(1, 0, 0, 1, 0, 0);
             scx.clearRect(0, 0, fullPx, fullPx);
             scx.save();

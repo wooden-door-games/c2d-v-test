@@ -568,6 +568,30 @@
       } catch (_) {}
     }
 
+    sendCloseBeacon(encStr, isEmpty = false) {
+      const payload = JSON.stringify({
+        action: 'close',
+        room: this.room,
+        peerId: this.peerId,
+        empty: Boolean(isEmpty),
+        bye: isEmpty ? undefined : (encStr || undefined)
+      });
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+          const blob = new Blob([payload], { type: 'application/json' });
+          if (navigator.sendBeacon(this.url, blob)) return;
+        }
+      } catch (_) {}
+      try {
+        fetch(this.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          keepalive: true,
+          body: payload
+        }).catch(() => {});
+      } catch (_) {}
+    }
+
     _clearPollTimer() {
       if (this._pollTimer) {
         clearTimeout(this._pollTimer);
@@ -2011,11 +2035,25 @@
     }
 
     disconnect(skipBye = false) {
+      const wasHost = this.isHostFlag;
+      const isEmptyRoom = wasHost && this._hostPeers.size === 0;
       if (this.connected && !skipBye) {
-        if (this._vercelRelay && this._vercelRelay.connected && this._preEncryptedBye) {
-          try { this._vercelRelay.sendBeaconEncrypted(this._preEncryptedBye); } catch (_) {}
+        if (this._vercelRelay && this._vercelRelay.connected) {
+          try {
+            if (wasHost) {
+              this._vercelRelay.sendCloseBeacon(this._preEncryptedBye, isEmptyRoom);
+            } else if (this._preEncryptedBye) {
+              this._vercelRelay.sendBeaconEncrypted(this._preEncryptedBye);
+            }
+          } catch (_) {}
         }
-        try { this._sendRaw({ kind: 'net:bye', from: this.localPlayerId, to: '*' }); } catch (_) {}
+        try {
+          if (!isEmptyRoom) {
+            this._sendRaw({ kind: 'net:bye', from: this.localPlayerId, to: '*' });
+          }
+        } catch (_) {}
+      } else if (this.connected && wasHost && isEmptyRoom && this._vercelRelay && this._vercelRelay.connected) {
+        try { this._vercelRelay.sendCloseBeacon('', true); } catch (_) {}
       }
       this._manualClose = true;
       this.connected = false;

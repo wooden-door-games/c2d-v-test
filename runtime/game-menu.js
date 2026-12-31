@@ -598,6 +598,7 @@
       GameAchievements._spoilersRevealed = false;
       GameAchievements._syncFromStorage();
       this.ensureDom();
+      this._root.classList.remove('gm-lobby-panel');
       this._topbar?.classList.remove('hidden');
       this._root.querySelector('[data-gm="exit-menu"]')?.classList.toggle('hidden', !document.body.classList.contains('standalone-game-mode'));
       this._root.classList.remove('hidden');
@@ -608,10 +609,16 @@
     },
 
     onPlayStop() {
+      this._lobbyTempShow = false;
       GameAchievements._spoilersRevealed = false;
       this._clearAllToasts();
       this.closeAll();
-      if (this._root) this._root.classList.add('hidden');
+      if (this._topbar) this._topbar.classList.add('hidden');
+      if (this._root) {
+        this._root.classList.remove('gm-lobby-panel');
+        this._root.classList.add('hidden');
+      }
+      try { window.StandaloneGame?.onSubpanelClose?.(); } catch (_) {}
     },
 
     isAnyPanelOpen() {
@@ -656,17 +663,24 @@
       this._root?.querySelector('.gm-hamburger')?.classList.remove('active');
       if (this._lobbyTempShow && typeof Viewport !== 'undefined' && Viewport.mode !== 'play') {
         this._lobbyTempShow = false;
-        this._topbar?.classList.remove('hidden');
+        this._root?.classList.remove('gm-lobby-panel');
+        this._topbar?.classList.add('hidden');
         this._root?.classList.add('hidden');
+        try { window.StandaloneGame?.onSubpanelClose?.(); } catch (_) {}
       }
     },
 
     openPanel(kind) {
       this.ensureDom();
-      if (this._root.classList.contains('hidden') && document.body.classList.contains('standalone-game-mode')) {
+      const inLobby = document.body.classList.contains('standalone-game-mode') && !document.body.classList.contains('playing');
+      if (inLobby) {
         this._lobbyTempShow = true;
+        this._root.classList.add('gm-lobby-panel');
         this._root.classList.remove('hidden');
         this._topbar?.classList.add('hidden');
+        try { window.StandaloneGame?.onSubpanelOpen?.(); } catch (_) {}
+      } else {
+        this._root.classList.remove('gm-lobby-panel');
       }
       this._menuOpen = false;
       this._dropdown.classList.add('hidden');

@@ -213,6 +213,7 @@ function getSpriteBitmap(sprite) {
   cv.width = Math.max(1, Math.round(sprite.w));
   cv.height = Math.max(1, Math.round(sprite.h));
   const cx = cv.getContext('2d');
+  if (!cx) { cv.width = 0; cv.height = 0; return null; }
   cx.imageSmoothingEnabled = false;
 
   let allOpaque = !!(sprite.pixels && sprite.pixels.length >= sprite.w * sprite.h);
@@ -267,6 +268,7 @@ function getVectorSpriteBitmap(sprite, tierScale) {
   cv.width = pw;
   cv.height = ph;
   const cx = cv.getContext('2d');
+  if (!cx) { cv.width = 0; cv.height = 0; return null; }
   cx.scale(pw / bw, ph / bh);
   cx.translate(-minX, -minY);
   sprite.vectors.forEach((v) => drawSmoothVector(cx, v));
@@ -332,9 +334,11 @@ function drawSpriteContent(c, sprite, w, h, camZoom = 0) {
         const maxS = Math.abs(sx) > Math.abs(sy) ? Math.abs(sx) : Math.abs(sy);
         pxPerSpriteUnit = camZoom * maxS;
         if (pxPerSpriteUnit < 1) pxPerSpriteUnit = 1;
-      } else {
+      } else if (typeof c.getTransform === 'function') {
         const m = c.getTransform();
         pxPerSpriteUnit = Math.max(Math.hypot(m.a, m.b) * sx, Math.hypot(m.c, m.d) * sy, 1);
+      } else {
+        pxPerSpriteUnit = Math.max(Math.abs(sx), Math.abs(sy), 1);
       }
       const tier = pxPerSpriteUnit <= 1 ? 1 : pxPerSpriteUnit <= 2 ? 2 : pxPerSpriteUnit <= 4 ? 4 : pxPerSpriteUnit <= 8 ? 8 : pxPerSpriteUnit <= 16 ? 16 : 32;
       cached = getVectorSpriteBitmap(sprite, tier);
@@ -370,7 +374,8 @@ function drawSpriteContent(c, sprite, w, h, camZoom = 0) {
   }
   if (meta.hasPixels) {
     c.imageSmoothingEnabled = false;
-    c.drawImage(getSpriteBitmap(sprite), -w / 2, -h / 2, w, h);
+    const bmp = getSpriteBitmap(sprite);
+    if (bmp) c.drawImage(bmp, -w / 2, -h / 2, w, h);
   }
   c.restore();
 }

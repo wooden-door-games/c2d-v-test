@@ -3,7 +3,8 @@
 // Uses Upstash Redis REST API (connect free "Upstash Redis" in Vercel -> Storage) with atomic Lua EVAL,
 // or falls back to in-memory rooms when running outside Vercel (e.g., local single-process dev server).
 
-const ROOM_TTL_SEC = 1800;
+const ROOM_TTL_SEC = 300;
+const ROOM_CLOSE_GRACE_SEC = 15;
 const MAX_ROOM_MESSAGES = 200;
 
 const LUA_SYNC = [
@@ -119,6 +120,23 @@ function memorySync(roomCode, peerId, cursor, encodedOut) {
   return { seq: room.seq, items: unseen };
 }
 
+function memoryClose(roomCode, peerId, encodedBye, isEmpty) {
+  if (isEmpty) {
+    memRooms.delete(roomCode);
+    return;
+  }
+  const room = memRooms.get(roomCode);
+  if (!room) return;
+  if (encodedBye) {
+    room.seq += 1;
+    room.items.push({ seq: room.seq, raw: encodedBye });
+    if (room.items.length > MAX_ROOM_MESSAGES) {
+      room.items.splice(0, room.items.length - MAX_ROOM_MESSAGES);
+    }
+  }
+  room.updatedAt = Date.now() - (ROOM_TTL_SEC - ROOM_CLOSE_GRACE_SEC) * 1000;
+}
+
 function filterMessages(rawList, peerId) {
   const out = [];
   if (!Array.isArray(rawList)) return out;
@@ -190,6 +208,39 @@ module.exports = async function handler(req, res) {
   const peerId = sanitizePeer(body.peerId);
   if (roomCode.length < 4 || !peerId) {
     return sendJson(res, 400, { ok: false, code: 'INVALID_PARAMS' });
+  }
+
+  if (action === 'close') {
+    const isEmpty = Boolean(body.empty);
+    const byeData = body.bye;
+    const encodedBye = byeData !== undefined
+      ? JSON.stringify({ f: peerId, t: '*', d: byeData })
+      : '';
+    try {
+      if (creds) {
+        const redisKey = `coal2d:room:${roomCode}`;
+        const seqKey = `${redisKey}:seq`;
+        if (isEmpty || !encodedBye) {
+          await redisExec(creds, ['DEL', redisKey, seqKey]);
+        } else {
+          const closeLua = [
+            "local key = KEYS[1]",
+            "local seqKey = key .. ':seq'",
+            "local seq = redis.call('INCR', seqKey)",
+            "redis.call('ZADD', key, seq, tostring(seq) .. '\\n' .. ARGV[1])",
+            "redis.call('EXPIRE', seqKey, " + ROOM_CLOSE_GRACE_SEC + ")",
+            "redis.call('EXPIRE', key, " + ROOM_CLOSE_GRACE_SEC + ")",
+            "return seq"
+          ].join('\n');
+          await redisExec(creds, ['EVAL', closeLua, 1, redisKey, encodedBye]);
+        }
+      } else {
+        memoryClose(roomCode, peerId, encodedBye, isEmpty || !encodedBye);
+      }
+      return sendJson(res, 200, { ok: true, closed: true, deleted: isEmpty || !encodedBye });
+    } catch (err) {
+      return sendJson(res, 502, { ok: false, code: 'RELAY_CLOSE_FAILED', msg: err?.message || 'Relay close error' });
+    }
   }
 
   const cursor = Number.isFinite(Number(body.cursor)) ? Number(body.cursor) : -1;
