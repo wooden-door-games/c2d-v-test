@@ -1,10 +1,15 @@
 // standalone-boot.js
-// Lightweight standalone game bootstrapper (NO editor, NO toolbar, NO explorer, NO flicker).
-// Loads game.data.json + config.json, applies minimal editor-global shims for runtime compatibility,
-// presents a clean title & real Co-op lobby screen, and launches the game immediately.
+// Clean standalone game bootstrapper (NO editor UI).
+// Renders the Wooden Construct styled Main Menu (blurred glowing spheres, tabs, DonationAlerts modal,
+// Menu Music from soundtracks/, Settings/Skins/Achievements integration, and multi-transport Co-op).
 
 (function () {
   'use strict';
+
+  let _pristineGameDataJson = '';
+  let _menuMusicHowl = null;
+  let _menuMusicTimer = null;
+  let _menuUnlockBound = false;
 
   // Minimal safe no-op shims for editor-only globals referenced inside shared runtime files
   function installRuntimeShims() {
@@ -44,11 +49,19 @@
     if (typeof window.stopPlay === 'undefined') {
       window.stopPlay = (reasonMsg = '', isError = false) => {
         try {
+          if (typeof GameMenu !== 'undefined' && GameMenu.closeAll) GameMenu.closeAll();
           if (typeof Coop !== 'undefined' && Coop.netMode) Coop.stopNetwork();
+          else if (typeof Coop !== 'undefined' && Coop.active) Coop.reset(true);
           if (typeof Viewport !== 'undefined' && Viewport.stopPlay) Viewport.stopPlay();
+          if (typeof ScriptEngine !== 'undefined') {
+            ScriptEngine.stopScriptSounds?.();
+          }
           if (typeof RetroMinigameUI !== 'undefined' && RetroMinigameUI.forceStop) RetroMinigameUI.forceStop();
           if (typeof GeneratorMinigameUI !== 'undefined' && GeneratorMinigameUI.forceStop) GeneratorMinigameUI.forceStop();
+          if (typeof GameUI !== 'undefined' && GameUI.close) GameUI.close();
+          if (typeof CoalEvents !== 'undefined' && CoalEvents.reset) CoalEvents.reset();
         } catch (_) {}
+        restorePristineLevelData();
         showLobbyScreen(reasonMsg, isError);
       };
     }
@@ -81,6 +94,9 @@
     appId: 'coal2d-game',
     allowCoop: true,
     maxPlayers: 4,
+    logoPath: '',
+    donationUrl: '',
+    menuMusicTrack: '',
     customRelayUrl: '',
     vercelRelayUrl: '/api/relay',
     enableCustomWs: true,
@@ -94,12 +110,28 @@
 
   let _netTransport = null;
   let _lobbyEl = null;
+  let _menuView = 'main'; // 'main' | 'coop'
+  let _coopRole = 'none'; // 'none' | 'player' | 'host'
 
   function loadJson(url) {
     return fetch(url, { cache: 'no-store' }).then((r) => {
       if (!r.ok) throw new Error(`HTTP ${r.status} while loading ${url}`);
       return r.json();
     });
+  }
+
+  function restorePristineLevelData() {
+    if (!_pristineGameDataJson || typeof Level === 'undefined') return;
+    try {
+      const fresh = JSON.parse(_pristineGameDataJson);
+      Level.data = fresh;
+      Level._objMapSrc = null;
+      Level._objMap = null;
+      Level._objMapLen = -1;
+      if (typeof Level.migrate === 'function') Level.migrate();
+      if (typeof Level._bindLevelAccessors === 'function') Level._bindLevelAccessors();
+      switchToStartLevel();
+    } catch (_) {}
   }
 
   function showLoadError(msg) {
@@ -130,12 +162,8 @@
   function saveNick(v) {
     try { localStorage.setItem('sg_player_nick', String(v || '').slice(0, 24)); } catch (_) {}
   }
-
   function getSavedSkinId() {
     try { return localStorage.getItem('sg_player_skin') || ''; } catch (_) { return ''; }
-  }
-  function saveSkinId(id) {
-    try { localStorage.setItem('sg_player_skin', String(id || '')); } catch (_) {}
   }
 
   function formatDiagLines(list) {
@@ -147,64 +175,389 @@
     }).join('\n');
   }
 
+  function getMusicVolMultiplier() {
+    if (typeof GameMenu !== 'undefined' && typeof GameMenu.getVolumes === 'function') {
+      return Number(GameMenu.getVolumes().music ?? 1);
+    }
+    return 1;
+  }
+
+  function syncMenuMusicVolume() {
+    if (!_menuMusicHowl) return;
+    try {
+      const target = Math.max(0, Math.min(1, 0.72 * getMusicVolMultiplier()));
+      _menuMusicHowl.volume(target);
+    } catch (_) {}
+  }
+
+  function startMenuMusic() {
+    const track = String(_config.menuMusicTrack || '').trim();
+    if (!track || typeof Howl === 'undefined') return;
+    if (document.body.classList.contains('playing')) return;
+    if (_menuMusicHowl) {
+      try {
+        if (_menuMusicHowl.playing()) {
+          syncMenuMusicVolume();
+          return;
+        }
+        _menuMusicHowl.play();
+        syncMenuMusicVolume();
+        return;
+      } catch (_) {}
+    }
+
+    const srcUrl = track.startsWith('data:') || /^https?:\/\//i.test(track)
+      ? track
+      : `./soundtracks/${encodeURIComponent(track)}`;
+
+    const targetVol = Math.max(0, Math.min(1, 0.72 * getMusicVolMultiplier()));
+    try {
+      _menuMusicHowl = new Howl({
+        src: [srcUrl],
+        loop: true,
+        volume: targetVol,
+        onloaderror: () => {
+          try { _menuMusicHowl?.unload(); } catch (_) {}
+          _menuMusicHowl = null;
+        },
+        onplayerror: () => {
+          bindMenuAudioUnlock();
+        }
+      });
+      _menuMusicHowl.play();
+      bindMenuAudioUnlock();
+    } catch (_) {}
+  }
+
+  function bindMenuAudioUnlock() {
+    if (_menuUnlockBound) return;
+    _menuUnlockBound = true;
+    const unlock = () => {
+      if (document.body.classList.contains('playing')) return;
+      try {
+        if (typeof Howler !== 'undefined' && Howler.ctx && Howler.ctx.state === 'suspended') {
+          Howler.ctx.resume().catch(() => {});
+        }
+        if (_menuMusicHowl && !_menuMusicHowl.playing()) {
+          _menuMusicHowl.play();
+          syncMenuMusicVolume();
+        }
+      } catch (_) {}
+    };
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
+  }
+
+  function stopMenuMusic(fadeMs = 320) {
+    if (_menuMusicTimer) { clearTimeout(_menuMusicTimer); _menuMusicTimer = null; }
+    if (!_menuMusicHowl) return;
+    const h = _menuMusicHowl;
+    _menuMusicHowl = null;
+    try {
+      if (fadeMs > 0 && h.playing()) {
+        const cur = Number(h.volume() || 0.5);
+        h.fade(cur, 0, fadeMs);
+        _menuMusicTimer = setTimeout(() => {
+          try { h.stop(); h.unload(); } catch (_) {}
+        }, fadeMs + 30);
+      } else {
+        h.stop();
+        h.unload();
+      }
+    } catch (_) {
+      try { h.unload(); } catch (__) {}
+    }
+  }
+
+  function renderProvidersList() {
+    const details = document.createElement('details');
+    details.className = 'sg-details';
+    const sum = document.createElement('summary');
+    sum.textContent = 'Провайдеры подключения';
+    const ul = document.createElement('ul');
+    ul.className = 'sg-provider-list';
+    const items = [
+      '1. Vercel HTTPS Relay (/api/relay · порт 443)',
+      '2. Свой WebSocket Relay (customRelayUrl)',
+      '3. WebRTC P2P DataChannel (прямое соединение)',
+      '4. MQTT-over-WSS (Eclipse / Mosquitto / HiveMQ / EMQX)',
+      '5. Резерв HTTPS/WSS (ntfy.sh, WebTorrent трекеры, PeerJS)'
+    ];
+    items.forEach(txt => {
+      const li = document.createElement('li');
+      li.textContent = txt;
+      ul.appendChild(li);
+    });
+    details.append(sum, ul);
+    return details;
+  }
+
+  function openDonateModal() {
+    let backdrop = document.getElementById('sg-donate-modal');
+    if (backdrop) backdrop.remove();
+    const url = String(_config.donationUrl || '').trim();
+
+    backdrop = document.createElement('div');
+    backdrop.id = 'sg-donate-modal';
+    backdrop.className = 'sg-modal-backdrop';
+
+    const card = document.createElement('div');
+    card.className = 'sg-modal-card';
+
+    const head = document.createElement('div');
+    head.className = 'sg-card-head';
+    const hTitle = document.createElement('span');
+    hTitle.textContent = 'Внешний переход';
+    head.appendChild(hTitle);
+
+    const body = document.createElement('div');
+    body.className = 'sg-modal-body';
+
+    const msg = document.createElement('div');
+    msg.innerHTML = url
+      ? 'Вы покидаете <b>COAL 2D</b> и переходите на сайт <b>DonationAlerts</b> для поддержки разработки. Продолжить?'
+      : 'Ссылка на DonationAlerts не указана при сборке этого билда.';
+
+    const acts = document.createElement('div');
+    acts.className = 'sg-modal-actions';
+
+    const btnCancel = document.createElement('button');
+    btnCancel.type = 'button';
+    btnCancel.className = 'sg-btn sg-btn-small sg-btn-center';
+    btnCancel.textContent = url ? 'Отмена' : 'Закрыть';
+    btnCancel.onclick = () => backdrop.remove();
+    acts.appendChild(btnCancel);
+
+    if (url) {
+      const link = document.createElement('a');
+      link.href = url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.className = 'sg-btn sg-btn-primary sg-btn-small sg-btn-center';
+      link.style.textDecoration = 'none';
+      link.textContent = 'Перейти на DonationAlerts';
+      link.onclick = () => {
+        setTimeout(() => backdrop.remove(), 80);
+      };
+      acts.appendChild(link);
+    }
+
+    body.append(msg, acts);
+    card.append(head, body);
+    backdrop.appendChild(card);
+    backdrop.onclick = (e) => {
+      if (e.target === backdrop) backdrop.remove();
+    };
+    document.body.appendChild(backdrop);
+  }
+
+  function setMenuView(view, role = 'none') {
+    _menuView = view;
+    if (role !== undefined) _coopRole = role;
+    if (!_lobbyEl) return;
+    const headTitle = _lobbyEl.querySelector('#sg-card-title');
+    const backBtn = _lobbyEl.querySelector('#sg-back-btn');
+    const mainTab = _lobbyEl.querySelector('#sg-tab-main');
+    const coopTab = _lobbyEl.querySelector('#sg-tab-coop');
+    const btnRolePlayer = _lobbyEl.querySelector('#sg-role-player');
+    const btnRoleHost = _lobbyEl.querySelector('#sg-role-host');
+    const subPlayer = _lobbyEl.querySelector('#sg-sub-player');
+    const subHost = _lobbyEl.querySelector('#sg-sub-host');
+
+    const isCoop = _menuView === 'coop';
+    if (headTitle) headTitle.textContent = isCoop ? 'МУЛЬТИПЛЕЕР (BETA)' : 'ГЛАВНОЕ МЕНЮ';
+    if (backBtn) backBtn.classList.toggle('hidden', !isCoop);
+    if (mainTab) mainTab.classList.toggle('hidden', isCoop);
+    if (coopTab) coopTab.classList.toggle('hidden', !isCoop);
+
+    if (btnRolePlayer) btnRolePlayer.classList.toggle('is-selected', _coopRole === 'player');
+    if (btnRoleHost) btnRoleHost.classList.toggle('is-selected', _coopRole === 'host');
+    if (subPlayer) subPlayer.classList.toggle('hidden', _coopRole !== 'player');
+    if (subHost) subHost.classList.toggle('hidden', _coopRole !== 'host');
+  }
+
   function ensureLobbyDom() {
     if (_lobbyEl) return _lobbyEl;
     const el = document.createElement('div');
     el.id = 'sg-lobby';
     el.className = 'sg-lobby hidden';
 
+    // Blurred glowing floating spheres background
+    const orbs = document.createElement('div');
+    orbs.className = 'sg-orbs';
+    orbs.setAttribute('aria-hidden', 'true');
+    for (let i = 1; i <= 5; i++) {
+      const orb = document.createElement('div');
+      orb.className = `sg-orb sg-orb-${i}`;
+      orbs.appendChild(orb);
+    }
+    const veil = document.createElement('div');
+    veil.className = 'sg-blur-veil';
+    veil.setAttribute('aria-hidden', 'true');
+
+    const shell = document.createElement('div');
+    shell.className = 'sg-shell';
+
+    // Centered Logo
+    const logoWrap = document.createElement('div');
+    logoWrap.className = 'sg-logo-wrap';
+    if (_config.logoPath) {
+      const img = document.createElement('img');
+      img.className = 'sg-logo-img';
+      img.src = _config.logoPath;
+      img.alt = _config.title || 'Game Logo';
+      img.onerror = () => {
+        img.remove();
+        const fallback = document.createElement('h1');
+        fallback.className = 'sg-title';
+        fallback.textContent = _config.title || 'COAL 2D';
+        logoWrap.prepend(fallback);
+      };
+      logoWrap.appendChild(img);
+    } else {
+      const fallback = document.createElement('h1');
+      fallback.className = 'sg-title';
+      fallback.textContent = _config.title || 'COAL 2D';
+      logoWrap.appendChild(fallback);
+    }
+    const ver = document.createElement('div');
+    ver.className = 'sg-ver';
+    ver.textContent = `v${_config.version || '1.0.0'}`;
+    logoWrap.appendChild(ver);
+
+    // Main Wooden Construct Card
     const card = document.createElement('div');
     card.className = 'sg-card';
 
-    const title = document.createElement('h1');
-    title.className = 'sg-title';
-    title.textContent = _config.title || 'Game';
+    const cardHead = document.createElement('div');
+    cardHead.className = 'sg-card-head';
+    const cardTitle = document.createElement('span');
+    cardTitle.id = 'sg-card-title';
+    cardTitle.textContent = 'ГЛАВНОЕ МЕНЮ';
+    const backBtn = document.createElement('button');
+    backBtn.type = 'button';
+    backBtn.id = 'sg-back-btn';
+    backBtn.className = 'sg-back-btn hidden';
+    backBtn.textContent = '← Назад';
+    backBtn.onclick = () => {
+      showBanner('', false);
+      setMenuView('main', 'none');
+    };
+    cardHead.append(cardTitle, backBtn);
 
-    const sub = document.createElement('div');
-    sub.className = 'sg-ver';
-    sub.textContent = `v${_config.version || '1.0.0'}`;
+    const cardBody = document.createElement('div');
+    cardBody.className = 'sg-card-body';
 
     const banner = document.createElement('div');
     banner.id = 'sg-banner';
     banner.className = 'sg-banner hidden';
 
-    const mainBtns = document.createElement('div');
-    mainBtns.className = 'sg-actions';
+    // TAB 1: Main Menu Buttons
+    const tabMain = document.createElement('div');
+    tabMain.id = 'sg-tab-main';
+    tabMain.className = 'sg-menu-list';
 
-    const btnSolo = document.createElement('button');
-    btnSolo.type = 'button';
-    btnSolo.className = 'sg-btn sg-btn-primary';
-    btnSolo.textContent = 'Играть соло';
-    btnSolo.onclick = () => launchSolo();
+    const makeMenuBtn = (label, dotCls, onClick, opts = {}) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'sg-btn' + (opts.primary ? ' sg-btn-primary' : '');
+      const left = document.createElement('span');
+      left.className = 'sg-btn-row';
+      const dot = document.createElement('span');
+      dot.className = `sg-dot ${dotCls}`;
+      const txt = document.createElement('span');
+      txt.textContent = label;
+      left.append(dot, txt);
+      b.appendChild(left);
+      if (opts.tag) {
+        const tg = document.createElement('span');
+        tg.className = 'sg-beta-tag';
+        tg.textContent = opts.tag;
+        b.appendChild(tg);
+      }
+      b.onclick = onClick;
+      return b;
+    };
 
-    mainBtns.appendChild(btnSolo);
+    const btnSolo = makeMenuBtn('Играть в соло (Эпизод 1)', 'sg-dot-blue', () => launchSolo(), { primary: true });
+    tabMain.appendChild(btnSolo);
 
-    // Optional Co-op panel
-    let coopSection = null;
-    if (_config.allowCoop && typeof window.NetCoop !== 'undefined') {
-      coopSection = document.createElement('div');
-      coopSection.className = 'sg-coop-box';
+    const canCoop = !!(_config.allowCoop && typeof window.NetCoop !== 'undefined');
+    if (canCoop) {
+      const btnMulti = makeMenuBtn('Мультиплеер', 'sg-dot-green', () => {
+        showBanner('', false);
+        setMenuView('coop', _coopRole);
+      }, { tag: 'BETA' });
+      tabMain.appendChild(btnMulti);
+    }
 
-      const cTitle = document.createElement('div');
-      cTitle.className = 'sg-coop-title';
-      cTitle.textContent = 'Кооператив онлайн';
+    const div1 = document.createElement('div');
+    div1.className = 'sg-divider';
+    tabMain.appendChild(div1);
 
+    tabMain.appendChild(makeMenuBtn('Настройки', 'sg-dot-gray', () => {
+      if (typeof GameMenu !== 'undefined') GameMenu.openPanel?.('settings');
+    }));
+    tabMain.appendChild(makeMenuBtn('Скины', 'sg-dot-blue', () => {
+      if (typeof GameMenu !== 'undefined') GameMenu.openPanel?.('skins');
+    }));
+    tabMain.appendChild(makeMenuBtn('Достижения', 'sg-dot-gold', () => {
+      if (typeof GameMenu !== 'undefined') GameMenu.openPanel?.('achievements');
+    }));
+
+    const div2 = document.createElement('div');
+    div2.className = 'sg-divider';
+    tabMain.appendChild(div2);
+
+    tabMain.appendChild(makeMenuBtn('Поддержать разработку', 'sg-dot-amber', () => openDonateModal()));
+
+    // TAB 2: Multiplayer Tab
+    const tabCoop = document.createElement('div');
+    tabCoop.id = 'sg-tab-coop';
+    tabCoop.className = 'sg-menu-list hidden';
+
+    if (canCoop) {
+      const nickLbl = document.createElement('label');
+      nickLbl.className = 'sg-field-lbl';
+      const nickTxt = document.createElement('span');
+      nickTxt.textContent = 'Ваш никнейм (сохраняется автоматически)';
       const nickInput = document.createElement('input');
       nickInput.type = 'text';
       nickInput.id = 'sg-nick';
       nickInput.className = 'sg-input';
       nickInput.maxLength = 24;
-      nickInput.placeholder = 'Ваш никнейм';
+      nickInput.placeholder = 'Введите никнейм...';
       nickInput.value = getSavedNick() || `Игрок_${Math.floor(100 + Math.random() * 899)}`;
+      nickInput.addEventListener('input', () => saveNick(nickInput.value.trim()));
+      nickLbl.append(nickTxt, nickInput);
 
-      const row = document.createElement('div');
-      row.className = 'sg-row';
+      const roleAsk = document.createElement('div');
+      roleAsk.className = 'sg-role-prompt';
+      roleAsk.textContent = 'Кем вы хотите быть?';
 
-      const btnHost = document.createElement('button');
-      btnHost.type = 'button';
-      btnHost.className = 'sg-btn sg-btn-accent';
-      btnHost.textContent = 'Создать комнату';
-      btnHost.onclick = () => launchCoopHost(nickInput.value.trim());
+      const roleTabs = document.createElement('div');
+      roleTabs.className = 'sg-role-tabs';
+
+      const btnRolePlayer = document.createElement('button');
+      btnRolePlayer.type = 'button';
+      btnRolePlayer.id = 'sg-role-player';
+      btnRolePlayer.className = 'sg-btn sg-btn-center';
+      btnRolePlayer.textContent = 'Я игрок!';
+      btnRolePlayer.onclick = () => setMenuView('coop', 'player');
+
+      const btnRoleHost = document.createElement('button');
+      btnRoleHost.type = 'button';
+      btnRoleHost.id = 'sg-role-host';
+      btnRoleHost.className = 'sg-btn sg-btn-center';
+      btnRoleHost.textContent = 'Я хост!';
+      btnRoleHost.onclick = () => setMenuView('coop', 'host');
+
+      roleTabs.append(btnRolePlayer, btnRoleHost);
+
+      // Subtab: Join by code
+      const subPlayer = document.createElement('div');
+      subPlayer.id = 'sg-sub-player';
+      subPlayer.className = 'sg-subtab hidden';
 
       const codeInput = document.createElement('input');
       codeInput.type = 'text';
@@ -214,33 +567,55 @@
       codeInput.placeholder = 'КОД';
 
       const urlRoom = new URLSearchParams(window.location.search).get('room');
-      if (urlRoom) codeInput.value = window.NetCoop.normalizeCode(urlRoom);
+      if (urlRoom) {
+        codeInput.value = window.NetCoop.normalizeCode(urlRoom);
+      }
 
       const btnJoin = document.createElement('button');
       btnJoin.type = 'button';
-      btnJoin.className = 'sg-btn';
-      btnJoin.textContent = 'Войти';
+      btnJoin.className = 'sg-btn sg-btn-primary sg-btn-center';
+      btnJoin.textContent = 'Подключиться';
       btnJoin.onclick = () => launchCoopJoin(codeInput.value.trim(), nickInput.value.trim());
+      codeInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          launchCoopJoin(codeInput.value.trim(), nickInput.value.trim());
+        }
+      });
 
       const joinRow = document.createElement('div');
       joinRow.className = 'sg-row';
       joinRow.append(codeInput, btnJoin);
-      row.append(btnHost);
+      subPlayer.appendChild(joinRow);
+
+      // Subtab: Host room
+      const subHost = document.createElement('div');
+      subHost.id = 'sg-sub-host';
+      subHost.className = 'sg-subtab hidden';
+
+      const btnHost = document.createElement('button');
+      btnHost.type = 'button';
+      btnHost.className = 'sg-btn sg-btn-primary sg-btn-center';
+      btnHost.textContent = 'Создать комнату';
+      btnHost.onclick = () => launchCoopHost(nickInput.value.trim());
+      subHost.appendChild(btnHost);
 
       const statusLine = document.createElement('div');
       statusLine.id = 'sg-net-status';
       statusLine.className = 'sg-status hidden';
 
+      const providers = renderProvidersList();
+
       const diagDetails = document.createElement('details');
       diagDetails.id = 'sg-diag';
-      diagDetails.className = 'sg-diag hidden';
+      diagDetails.className = 'sg-details sg-diag hidden';
       const diagSum = document.createElement('summary');
-      diagSum.textContent = 'Диагностика сети (для разработчика)';
+      diagSum.textContent = 'Журнал подключения (логи)';
       const diagPre = document.createElement('pre');
       diagPre.id = 'sg-diag-log';
       const diagCopy = document.createElement('button');
       diagCopy.type = 'button';
-      diagCopy.className = 'sg-btn sg-btn-small';
+      diagCopy.className = 'sg-btn sg-btn-small sg-btn-center';
       diagCopy.textContent = 'Скопировать лог';
       diagCopy.onclick = () => {
         try { navigator.clipboard?.writeText(diagPre.textContent || ''); } catch (_) {}
@@ -249,41 +624,21 @@
       };
       diagDetails.append(diagSum, diagPre, diagCopy);
 
-      coopSection.append(cTitle, nickInput, row, joinRow, statusLine, diagDetails);
+      tabCoop.append(nickLbl, roleAsk, roleTabs, subPlayer, subHost, statusLine, providers, diagDetails);
+
+      if (urlRoom) {
+        _menuView = 'coop';
+        _coopRole = 'player';
+      }
     }
 
-    // Secondary buttons (Skins / Achievements / Settings)
-    const secRow = document.createElement('div');
-    secRow.className = 'sg-sec-row';
-    const btnSkins = document.createElement('button');
-    btnSkins.type = 'button';
-    btnSkins.className = 'sg-btn sg-btn-ghost';
-    btnSkins.textContent = 'Скины';
-    btnSkins.onclick = () => {
-      if (typeof GameMenu !== 'undefined') GameMenu.openPanel?.('skins');
-    };
-    const btnAch = document.createElement('button');
-    btnAch.type = 'button';
-    btnAch.className = 'sg-btn sg-btn-ghost';
-    btnAch.textContent = 'Достижения';
-    btnAch.onclick = () => {
-      if (typeof GameMenu !== 'undefined') GameMenu.openPanel?.('achievements');
-    };
-    const btnSet = document.createElement('button');
-    btnSet.type = 'button';
-    btnSet.className = 'sg-btn sg-btn-ghost';
-    btnSet.textContent = 'Настройки';
-    btnSet.onclick = () => {
-      if (typeof GameMenu !== 'undefined') GameMenu.openPanel?.('settings');
-    };
-    secRow.append(btnSkins, btnAch, btnSet);
-
-    card.append(title, sub, banner, mainBtns);
-    if (coopSection) card.appendChild(coopSection);
-    card.appendChild(secRow);
-    el.appendChild(card);
+    cardBody.append(banner, tabMain, tabCoop);
+    card.append(cardHead, cardBody);
+    shell.append(logoWrap, card);
+    el.append(orbs, veil, shell);
     (document.getElementById('viewport-wrap') || document.body).appendChild(el);
     _lobbyEl = el;
+    setMenuView(_menuView, _coopRole);
     return el;
   }
 
@@ -323,11 +678,13 @@
     if (typeof Viewport !== 'undefined' && Viewport.render) {
       try { Viewport.resize?.(); Viewport.render(); } catch (_) {}
     }
+    startMenuMusic();
   }
 
   function hideLobbyScreen() {
     if (_lobbyEl) _lobbyEl.classList.add('hidden');
     showBanner('', false);
+    stopMenuMusic(320);
   }
 
   function buildTransport() {
@@ -364,10 +721,10 @@
   }
 
   function launchSolo() {
+    restorePristineLevelData();
     hideLobbyScreen();
     document.body.classList.add('playing');
     try { document.activeElement?.blur?.(); } catch (_) {}
-    switchToStartLevel();
     if (typeof Viewport !== 'undefined' && Viewport.startPlay) {
       Viewport.startPlay(null, { coop: false });
       Viewport.render?.();
@@ -385,6 +742,7 @@
     showBanner('', false);
     setLobbyBusy(true);
     try {
+      restorePristineLevelData();
       _netTransport = buildTransport();
       const info = await _netTransport.hostRoom({
         name: nick,
@@ -395,7 +753,6 @@
       hideLobbyScreen();
       document.body.classList.add('playing');
       try { document.activeElement?.blur?.(); } catch (_) {}
-      switchToStartLevel();
       Viewport.startPlay(null, {
         coop: false,
         netTransport: _netTransport,
@@ -413,6 +770,8 @@
       }
     } catch (err) {
       updateDiagnostics(_netTransport);
+      try { _netTransport?.close?.(); } catch (_) {}
+      _netTransport = null;
       showBanner(`${err?.title || 'Ошибка'}: ${err?.message || String(err)}`, true);
     } finally {
       setLobbyBusy(false);
@@ -425,6 +784,7 @@
     showBanner('', false);
     setLobbyBusy(true);
     try {
+      restorePristineLevelData();
       _netTransport = buildTransport();
       await _netTransport.joinRoom(rawCode, {
         name: nick,
@@ -435,7 +795,6 @@
       hideLobbyScreen();
       document.body.classList.add('playing');
       try { document.activeElement?.blur?.(); } catch (_) {}
-      switchToStartLevel();
       Viewport.startPlay(null, {
         coop: false,
         netTransport: _netTransport,
@@ -450,6 +809,8 @@
       Viewport.render?.();
     } catch (err) {
       updateDiagnostics(_netTransport);
+      try { _netTransport?.close?.(); } catch (_) {}
+      _netTransport = null;
       showBanner(`${err?.title || 'Ошибка'}: ${err?.message || String(err)}`, true);
     } finally {
       setLobbyBusy(false);
@@ -480,7 +841,21 @@
       if (mod && (e.code === 'KeyW' || e.key?.toLowerCase() === 'w')) {
         e.preventDefault();
       }
-      if (typeof Viewport === 'undefined' || Viewport.mode !== 'play') return;
+      if (typeof Viewport === 'undefined' || Viewport.mode !== 'play') {
+        if (e.key === 'Escape') {
+          const donateModal = document.getElementById('sg-donate-modal');
+          if (donateModal) {
+            e.preventDefault();
+            donateModal.remove();
+            return;
+          }
+          if (typeof GameMenu !== 'undefined' && GameMenu.isAnyPanelOpen?.()) {
+            e.preventDefault();
+            GameMenu.closeAll();
+          }
+        }
+        return;
+      }
 
       if (typeof Coop !== 'undefined' && Coop.active && Coop.handlePlayKeyDown?.(e)) return;
       if (typeof RetroMinigameUI !== 'undefined' && RetroMinigameUI.isBlocking?.()) return;
@@ -604,6 +979,7 @@
       if (!data || typeof data !== 'object') {
         throw new Error('game.data.json is empty or invalid.');
       }
+      _pristineGameDataJson = JSON.stringify(data);
 
       if (typeof Level !== 'undefined') {
         Level.data = data;
@@ -631,7 +1007,6 @@
         Viewport.render?.();
       }
 
-      // Auto-hydrate icons if available
       if (typeof window.hydrateIcons === 'function') {
         window.hydrateIcons(document.body);
       }
@@ -649,6 +1024,7 @@
   window.StandaloneGame = {
     getConfig: () => ({ ..._config }),
     showLobby: showLobbyScreen,
+    syncMenuMusicVolume,
     launchSolo,
     launchCoopHost,
     launchCoopJoin

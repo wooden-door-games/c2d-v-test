@@ -1,7 +1,10 @@
 {
-  "title": "IDK-7",
+  "title": "IDK-8",
   "version": "1.0.0",
-  "appId": "idk-7",
+  "appId": "idk-8",
+  "logoPath": "assets/logo.png",
+  "donationUrl": "https://www.donationalerts.com/r/gobbru",
+  "menuMusicTrack": "lobby.mp3",
   "allowCoop": true,
   "maxPlayers": 4,
   "customRelayUrl": "",

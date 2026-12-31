@@ -665,9 +665,11 @@ const Coop = {
 
     if (!this.transport.connected) return;
     const count = this.getPlayerCount();
-    const minInterval = count <= 1 ? 2000 : ((this.transport.activeChannel === 'mqtt_relay' || this.transport.activeChannel === 'vercel_relay') ? 100 : 66);
+    // Never spam Upstash/relay with player state when solo host is waiting in room
+    if (this.activePlayerId === 'host' && count <= 1) return;
+    const isRelay = this.transport.activeChannel === 'mqtt_relay' || this.transport.activeChannel === 'vercel_relay';
+    const minInterval = count <= 1 ? 2500 : (isRelay ? 105 : 66);
     if (now - this._netLastSentAt < minInterval) return;
-    this._netLastSentAt = now;
 
     const localRec = this.players.get(this.activePlayerId);
     if (!localRec) return;
@@ -676,6 +678,33 @@ const Coop = {
       localRec.levelId = (typeof Level !== 'undefined' ? Level.data?.currentLevelId : localRec.levelId);
     }
     const snap = this._serializePlayerSnap(localRec);
+    // Top-down movement mutates p.x/p.y without writing p.vx/p.vy; infer velocity from displacement
+    if (this._lastNetSnap && this._lastNetSnap.levelId === snap.levelId) {
+      const prev = this._lastNetSnap;
+      const dtSent = (now - (this._netLastSentAt || now)) / 1000;
+      if (dtSent > 0.02 && dtSent < 0.6 && Math.abs(snap.vx) < 0.5 && Math.abs(snap.vy) < 0.5) {
+        const dxPos = snap.x - prev.x;
+        const dyPos = snap.y - prev.y;
+        if (Math.hypot(dxPos, dyPos) > 0.5) {
+          snap.vx = Math.max(-600, Math.min(600, Math.round((dxPos / dtSent) * 10) / 10));
+          snap.vy = Math.max(-600, Math.min(600, Math.round((dyPos / dtSent) * 10) / 10));
+          snap.moving = true;
+        }
+      }
+      if (isRelay) {
+        const unchanged = Math.abs(snap.x - prev.x) < 0.35
+          && Math.abs(snap.y - prev.y) < 0.35
+          && snap.moving === prev.moving
+          && snap.dir === prev.dir
+          && snap.skinId === prev.skinId
+          && snap.levelId === prev.levelId
+          && snap.flashlightOn === prev.flashlightOn
+          && snap.onLadder === prev.onLadder;
+        if (unchanged && (now - this._netLastSentAt) < 2500) return;
+      }
+    }
+    this._netLastSentAt = now;
+    this._lastNetSnap = snap;
     this.transport._sendRaw?.({
       kind: 'game',
       from: this.activePlayerId,
@@ -710,25 +739,48 @@ const Coop = {
     if (ev === 'coop:pstate' && payload?.id && payload.id !== this.activePlayerId) {
       const rec = this._ensureRemotePlayer(payload.id, payload);
       if (!rec) return;
+      const nowPerf = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const prevT = rec._netTarget;
+      const prevLvl = rec.levelId;
       rec.lastSeen = Date.now();
       rec.levelId = payload.levelId || rec.levelId;
+      let vx = Number(payload.vx) || 0;
+      let vy = Number(payload.vy) || 0;
+      let moving = !!payload.moving;
+      const nextX = Number(payload.x) || 0;
+      const nextY = Number(payload.y) || 0;
+      if (Math.hypot(vx, vy) < 1 && prevT && prevLvl === rec.levelId) {
+        const dtRecv = (nowPerf - (prevT.recvAt || nowPerf)) / 1000;
+        if (dtRecv > 0.015 && dtRecv < 0.55) {
+          const dxr = nextX - prevT.x;
+          const dyr = nextY - prevT.y;
+          if (Math.hypot(dxr, dyr) > 1.0) {
+            vx = Math.max(-600, Math.min(600, dxr / dtRecv));
+            vy = Math.max(-600, Math.min(600, dyr / dtRecv));
+            moving = true;
+          }
+        }
+      }
       rec._netTarget = {
-        x: Number(payload.x) || 0,
-        y: Number(payload.y) || 0,
-        vx: Number(payload.vx) || 0,
-        vy: Number(payload.vy) || 0,
+        x: nextX,
+        y: nextY,
+        vx,
+        vy,
         dir: payload.dir,
-        moving: !!payload.moving,
-        onLadder: !!payload.onLadder
+        moving,
+        onLadder: !!payload.onLadder,
+        recvAt: nowPerf
       };
       if (rec.play) {
         if (payload.skinId && typeof SKINS !== 'undefined' && Array.isArray(SKINS)) {
           const sk = SKINS.find(s => s && s.id === payload.skinId);
           if (sk) rec.play.skin = sk;
         }
-        rec.play.facing = payload.dir ?? rec.play.facing;
-        rec.play.dir = payload.dir ?? rec.play.dir;
-        rec.play.moving = !!payload.moving;
+        if (payload.dir !== undefined && !moving) {
+          rec.play.facing = payload.dir;
+          rec.play.dir = payload.dir;
+        }
+        rec.play.moving = moving;
         rec.play.onLadder = !!payload.onLadder;
         rec.play.flashlightOn = !!payload.flashlightOn;
       }
@@ -810,20 +862,65 @@ const Coop = {
 
   _stepRemoteInterpolation() {
     if (!this.active || !this.netMode) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const dt = this._interpLastAt ? Math.min(0.05, Math.max(0.004, (now - this._interpLastAt) / 1000)) : 0.016;
+    this._interpLastAt = now;
+    const TAU = Math.PI * 2;
+    const posAlpha = 1 - Math.exp(-15 * dt);
+    const turnAlpha = 1 - Math.exp(-16 * dt);
+    const rttSec = Math.min(0.24, Math.max(0.03, (Number(this.transport?.rttMs) || 90) / 1000));
+    const maxLead = Math.min(0.14, 0.06 + rttSec * 0.35);
+
     this.players.forEach((rec, pid) => {
       if (pid === this.activePlayerId || !rec.connected || !rec._netTarget || !rec.play) return;
       const t = rec._netTarget;
-      const dx = t.x - rec.play.x;
-      const dy = t.y - rec.play.y;
-      if (Math.hypot(dx, dy) > 180) {
+      const prevX = Number(rec.play.x) || 0;
+      const prevY = Number(rec.play.y) || 0;
+
+      // Client-side ping smoothing: gentle velocity dead-reckoning (RTT-scaled cap) + exponential filter
+      const ageSec = t.moving ? Math.min(maxLead, Math.max(0, (now - (t.recvAt || now)) / 1000)) : 0;
+      const predX = t.x + (Number(t.vx) || 0) * ageSec;
+      const predY = t.y + (Number(t.vy) || 0) * ageSec;
+
+      const dx = predX - prevX;
+      const dy = predY - prevY;
+      if (Math.hypot(dx, dy) > 220) {
         rec.play.x = t.x;
         rec.play.y = t.y;
       } else {
-        rec.play.x += dx * 0.28;
-        rec.play.y += dy * 0.28;
+        rec.play.x = prevX + dx * posAlpha;
+        rec.play.y = prevY + dy * posAlpha;
       }
       rec.play.vx = t.vx;
       rec.play.vy = t.vy;
+
+      // 0-server-cost automatic character rotation / facing from motion vector
+      const stepVx = (rec.play.x - prevX) / dt;
+      const stepVy = (rec.play.y - prevY) / dt;
+      const dirX = Math.hypot(t.vx || 0, t.vy || 0) > 8 ? t.vx : stepVx;
+      const dirY = Math.hypot(t.vx || 0, t.vy || 0) > 8 ? t.vy : stepVy;
+      const speed = Math.hypot(dirX, dirY);
+
+      if (speed > 10) {
+        const targetAngle = Math.atan2(dirY, dirX);
+        const curAngle = Number.isFinite(rec.play.angle) ? rec.play.angle : targetAngle;
+        const da = ((targetAngle - curAngle + Math.PI) % TAU + TAU) % TAU - Math.PI;
+        let nextAngle = curAngle + (Math.abs(da) < 0.004 ? da : da * turnAlpha);
+        nextAngle = ((nextAngle + Math.PI) % TAU + TAU) % TAU - Math.PI;
+        rec.play.angle = nextAngle;
+        if (Math.abs(dirX) > 6) {
+          const nextFacing = dirX < 0 ? -1 : 1;
+          rec.play.facing = nextFacing;
+          rec.play.dir = nextFacing;
+        }
+        rec.play.moving = true;
+        rec.play.walkPhase = (rec.play.walkPhase || 0) + dt * Math.min(18, 6 + speed * 0.045);
+      } else {
+        if (!Number.isFinite(rec.play.angle)) {
+          rec.play.angle = (t.dir !== undefined && Number(t.dir) < 0) ? Math.PI : 0;
+        }
+        if (!t.moving) rec.play.moving = false;
+      }
     });
   },
 
@@ -881,6 +978,8 @@ const Coop = {
     if (this._netUnsub) { try { this._netUnsub(); } catch (_) {} this._netUnsub = null; }
     if (this._netStatusUnsub) { try { this._netStatusUnsub(); } catch (_) {} this._netStatusUnsub = null; }
     this._recentlyLeftPeers.clear();
+    this._lastNetSnap = null;
+    this._interpLastAt = 0;
     this.netMode = false;
     if (this._netPillEl) this._netPillEl.classList.add('hidden');
     this.active = false;

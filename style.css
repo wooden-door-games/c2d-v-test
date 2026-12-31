@@ -9508,7 +9508,17 @@ html body #gm-root.gm-root.coop-half-right .gm-panel {
 }
 html body #gm-root.gm-root.hidden { display: none !important; }
 
-html body #gm-root.gm-root .gm-hamburger {
+html body #gm-root.gm-root .gm-topbar {
+  display: flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  pointer-events: none !important;
+}
+html body #gm-root.gm-root .gm-topbar.hidden { display: none !important; }
+
+html body #gm-root.gm-root .gm-hamburger,
+html body #gm-root.gm-root .gm-chat-btn {
+  position: relative !important;
   pointer-events: auto !important;
   width: 38px !important;
   height: 34px !important;
@@ -9525,8 +9535,25 @@ html body #gm-root.gm-root .gm-hamburger {
   margin: 0 !important;
   color: #cbd2e0 !important;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45) !important;
-  transition: border-color 0.14s, background 0.14s !important;
+  transition: border-color 0.14s, background 0.14s, color 0.14s !important;
 }
+html body #gm-root.gm-root .gm-chat-btn.gm-disabled,
+html body #gm-root.gm-root .gm-chat-btn:disabled {
+  opacity: 0.42 !important;
+  cursor: not-allowed !important;
+}
+html body #gm-root.gm-root .gm-chat-dot {
+  position: absolute !important;
+  top: -4px !important;
+  right: -4px !important;
+  width: 10px !important;
+  height: 10px !important;
+  border-radius: 50% !important;
+  background: #ef4444 !important;
+  border: 2px solid #14161c !important;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.65) !important;
+}
+html body #gm-root.gm-root .gm-chat-dot.hidden { display: none !important; }
 html body #gm-root.gm-root .gm-hamburger span {
   display: block !important;
   width: 18px !important;
@@ -9536,7 +9563,9 @@ html body #gm-root.gm-root .gm-hamburger span {
   transition: background 0.14s !important;
 }
 html body #gm-root.gm-root .gm-hamburger:hover,
-html body #gm-root.gm-root .gm-hamburger.active {
+html body #gm-root.gm-root .gm-hamburger.active,
+html body #gm-root.gm-root .gm-chat-btn:hover:not(:disabled),
+html body #gm-root.gm-root .gm-chat-btn.active {
   border-color: #60a5fa !important;
   background: #1d2029 !important;
   color: #ffffff !important;
@@ -9603,22 +9632,21 @@ html body #gm-root.gm-root .gm-dot-blue { background: #60a5fa !important; }
 html body #gm-root.gm-root .gm-dot-green { background: #4ade80 !important; }
 html body #gm-root.gm-root .gm-dot-gold { background: #facc15 !important; }
 html body #gm-root.gm-root .gm-dot-gray { background: #94a3b8 !important; }
+html body #gm-root.gm-root .gm-dot-red { background: #ef4444 !important; }
 html body #gm-root.gm-root .gm-dot-dim { background: #4b5563 !important; }
-html body #gm-root.gm-root .gm-mi-badge {
-  margin-left: auto !important;
-  min-width: 18px !important;
-  height: 18px !important;
-  padding: 0 5px !important;
-  border-radius: 9px !important;
-  background: #ef4444 !important;
-  color: #ffffff !important;
-  font-size: 10px !important;
-  font-weight: 700 !important;
-  display: inline-flex !important;
+html body #gm-root.gm-root .gm-exit-confirm {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 9800 !important;
+  display: flex !important;
   align-items: center !important;
   justify-content: center !important;
+  padding: 16px !important;
+  background: rgba(6, 8, 12, 0.72) !important;
+  backdrop-filter: blur(4px) !important;
+  pointer-events: auto !important;
 }
-html body #gm-root.gm-root .gm-mi-badge.hidden { display: none !important; }
+html body #gm-root.gm-root .gm-exit-confirm.hidden { display: none !important; }
 html body #gm-root.gm-root .gm-menu-item.is-active {
   background: rgba(96, 165, 250, 0.14) !important;
   color: #ffffff !important;
@@ -10714,8 +10742,12 @@ body.playing #viewport-wrap {
 
 /* ===== Mobile Touch Game Controls ===== */
 .mgc-root {
-  position: absolute;
+  position: fixed;
   inset: 0;
+  width: 100%;
+  height: 100%;
+  height: 100dvh;
+  overflow: hidden;
   z-index: 9540;
   pointer-events: none;
   user-select: none;
@@ -10725,21 +10757,23 @@ body.playing #viewport-wrap {
 .mgc-root.hidden { display: none !important; }
 .mgc-left {
   position: absolute;
-  left: max(14px, env(safe-area-inset-left, 0px));
-  bottom: max(76px, calc(env(safe-area-inset-bottom, 0px) + 64px));
+  left: max(12px, env(safe-area-inset-left, 0px));
+  bottom: max(22px, calc(env(safe-area-inset-bottom, 0px) + 18px));
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  max-width: calc(50vw - 16px);
   pointer-events: none;
 }
 .mgc-right {
   position: absolute;
-  right: max(14px, env(safe-area-inset-right, 0px));
-  bottom: max(76px, calc(env(safe-area-inset-bottom, 0px) + 64px));
+  right: max(12px, env(safe-area-inset-right, 0px));
+  bottom: max(22px, calc(env(safe-area-inset-bottom, 0px) + 18px));
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   gap: 10px;
+  max-width: calc(50vw - 16px);
   pointer-events: none;
 }
 .mgc-joystick {
@@ -10814,11 +10848,15 @@ body.playing #viewport-wrap {
   border-color: rgba(56, 189, 248, 0.65);
 }
 .mgc-action {
-  min-width: 68px;
+  min-width: 64px;
+  max-width: calc(44vw - 16px);
   height: 44px;
-  padding: 0 14px;
+  padding: 0 12px;
   border-radius: 12px;
   font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   border-color: rgba(250, 204, 21, 0.72);
   background: rgba(23, 27, 38, 0.78);
 }
@@ -10902,14 +10940,10 @@ body.playing #viewport-wrap {
   }
 }
 
-@media (max-height: 500px) {
-  .mgc-left,
-  .mgc-right {
-    bottom: max(18px, calc(env(safe-area-inset-bottom, 0px) + 14px));
-  }
+@media (max-width: 480px) {
   .mgc-joystick {
-    width: 88px;
-    height: 88px;
+    width: 90px;
+    height: 90px;
   }
   .mgc-joy-knob {
     width: 38px;
@@ -10918,11 +10952,36 @@ body.playing #viewport-wrap {
   .mgc-arrow {
     width: 50px;
     height: 50px;
+    font-size: 18px;
   }
   .mgc-jump {
-    width: 66px;
-    height: 66px;
+    width: 68px;
+    height: 68px;
     font-size: 22px;
+  }
+}
+
+@media (max-height: 520px) {
+  .mgc-left,
+  .mgc-right {
+    bottom: max(14px, calc(env(safe-area-inset-bottom, 0px) + 10px));
+  }
+  .mgc-joystick {
+    width: 84px;
+    height: 84px;
+  }
+  .mgc-joy-knob {
+    width: 36px;
+    height: 36px;
+  }
+  .mgc-arrow {
+    width: 48px;
+    height: 48px;
+  }
+  .mgc-jump {
+    width: 64px;
+    height: 64px;
+    font-size: 21px;
   }
   .coop-chat-panel {
     height: 145px;

@@ -213,10 +213,11 @@
 
     getVolumes() {
       const p = this._loadPrefs();
+      const hasMenuMusic = !!(typeof window !== 'undefined' && window.StandaloneGame?.getConfig?.()?.menuMusicTrack);
       return {
         character: p.characterVol,
         sfx: this.hasAudioFolder('sfx') ? p.sfxVol : 1.0,
-        music: this.hasAudioFolder('soundtracks') ? p.musicVol : 1.0,
+        music: (this.hasAudioFolder('soundtracks') || hasMenuMusic) ? p.musicVol : 1.0,
         rawSfx: p.sfxVol,
         rawMusic: p.musicVol
       };
@@ -299,9 +300,17 @@
       root.id = 'gm-root';
       root.className = 'gm-root hidden';
       root.innerHTML = `
-        <button type="button" class="gm-hamburger" aria-label="Меню" title="Меню">
-          <span></span><span></span><span></span>
-        </button>
+        <div class="gm-topbar">
+          <button type="button" class="gm-hamburger" aria-label="Меню" title="Меню">
+            <span></span><span></span><span></span>
+          </button>
+          <button type="button" class="gm-chat-btn gm-disabled" data-gm="chat" disabled aria-disabled="true" aria-label="Чат" title="Чат">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+            </svg>
+            <span class="gm-chat-dot hidden" data-gm-chat-badge></span>
+          </button>
+        </div>
         <div class="gm-dropdown hidden" role="menu">
           <button type="button" class="gm-menu-item" data-gm="skins">
             <span class="gm-mi-dot gm-dot-blue"></span>
@@ -315,13 +324,22 @@
             <span class="gm-mi-dot gm-dot-gray"></span>
             <span class="gm-mi-label">Настройки</span>
           </button>
-          <button type="button" class="gm-menu-item gm-disabled" data-gm="chat" disabled aria-disabled="true">
-            <span class="gm-mi-dot gm-dot-dim"></span>
-            <span class="gm-mi-label">Чат (Недоступен)</span>
-            <span class="gm-mi-badge hidden" data-gm-chat-badge>0</span>
+          <button type="button" class="gm-menu-item gm-exit-item hidden" data-gm="exit-menu">
+            <span class="gm-mi-dot gm-dot-red"></span>
+            <span class="gm-mi-label">Выйти в меню</span>
           </button>
         </div>
         <div class="gm-panel hidden" role="dialog"></div>
+        <div class="gm-exit-confirm hidden" role="dialog" aria-modal="true">
+          <div class="gm-ach-confirm-card">
+            <div class="gm-ach-confirm-title">Выйти в главное меню?</div>
+            <div class="gm-ach-confirm-text">Внимание: текущий прогресс прохождения будет <b>утерян</b>! Вы уверены, что хотите выйти?</div>
+            <div class="gm-ach-confirm-actions">
+              <button type="button" class="gm-ach-cbtn cancel">Остаться</button>
+              <button type="button" class="gm-ach-cbtn danger">Выйти</button>
+            </div>
+          </div>
+        </div>
       `;
 
       // Prevent clicks inside menu from triggering canvas point-and-click movement
@@ -341,11 +359,26 @@
         Coop.toggleChat(!Coop._chatOpen);
         this.syncChatButton();
       };
+      const exitConfirm = root.querySelector('.gm-exit-confirm');
+      root.querySelector('[data-gm="exit-menu"]').onclick = () => {
+        this._menuOpen = false;
+        this._dropdown.classList.add('hidden');
+        this._root.querySelector('.gm-hamburger')?.classList.remove('active');
+        exitConfirm.classList.remove('hidden');
+      };
+      exitConfirm.querySelector('.cancel').onclick = () => exitConfirm.classList.add('hidden');
+      exitConfirm.querySelector('.danger').onclick = () => {
+        exitConfirm.classList.add('hidden');
+        this.closeAll();
+        if (typeof window.stopPlay === 'function') window.stopPlay();
+      };
 
       host.appendChild(root);
       this._root = root;
+      this._topbar = root.querySelector('.gm-topbar');
       this._dropdown = root.querySelector('.gm-dropdown');
       this._panel = root.querySelector('.gm-panel');
+      this._exitConfirm = exitConfirm;
       this._ensureToastLayer();
       this.syncSplitSide();
       this.syncChatButton();
@@ -394,29 +427,24 @@
       if (!this._root) return;
       const btn = this._root.querySelector('[data-gm="chat"]');
       if (!btn) return;
-      const dot = btn.querySelector('.gm-mi-dot');
-      const lbl = btn.querySelector('.gm-mi-label');
       const badge = btn.querySelector('[data-gm-chat-badge]');
       const coopOn = typeof Coop !== 'undefined' && Coop.active;
       if (coopOn) {
         btn.disabled = false;
         btn.removeAttribute('aria-disabled');
         btn.classList.remove('gm-disabled');
-        btn.classList.toggle('is-active', !!Coop._chatOpen);
-        if (dot) { dot.className = 'gm-mi-dot ' + (Coop._chatOpen ? 'gm-dot-blue' : 'gm-dot-green'); }
-        if (lbl) lbl.textContent = Coop._chatOpen ? 'Скрыть чат' : 'Чат';
+        btn.classList.toggle('active', !!Coop._chatOpen);
+        btn.title = Coop._chatOpen ? 'Скрыть чат' : 'Чат';
         const unread = !Coop._chatOpen ? (Coop._chatUnread || 0) : 0;
         if (badge) {
           badge.classList.toggle('hidden', unread <= 0);
-          badge.textContent = unread > 9 ? '9+' : String(unread);
         }
       } else {
         btn.disabled = true;
         btn.setAttribute('aria-disabled', 'true');
         btn.classList.add('gm-disabled');
-        btn.classList.remove('is-active');
-        if (dot) { dot.className = 'gm-mi-dot gm-dot-dim'; }
-        if (lbl) lbl.textContent = 'Чат (Недоступен)';
+        btn.classList.remove('active');
+        btn.title = 'Чат (только в мультиплеере)';
         if (badge) badge.classList.add('hidden');
       }
     },
@@ -570,7 +598,8 @@
       GameAchievements._spoilersRevealed = false;
       GameAchievements._syncFromStorage();
       this.ensureDom();
-      this._root.querySelector('.gm-hamburger')?.classList.remove('hidden');
+      this._topbar?.classList.remove('hidden');
+      this._root.querySelector('[data-gm="exit-menu"]')?.classList.toggle('hidden', !document.body.classList.contains('standalone-game-mode'));
       this._root.classList.remove('hidden');
       this.closeAll();
       this.syncSplitSide();
@@ -586,7 +615,8 @@
     },
 
     isAnyPanelOpen() {
-      return !!(this._menuOpen || this._activePanel);
+      const exitOpen = !!(this._exitConfirm && !this._exitConfirm.classList.contains('hidden'));
+      return !!(this._menuOpen || this._activePanel || exitOpen);
     },
 
     toggleMenu() {
@@ -622,10 +652,11 @@
       this._activePanel = null;
       if (this._dropdown) this._dropdown.classList.add('hidden');
       if (this._panel) this._panel.classList.add('hidden');
+      if (this._exitConfirm) this._exitConfirm.classList.add('hidden');
       this._root?.querySelector('.gm-hamburger')?.classList.remove('active');
       if (this._lobbyTempShow && typeof Viewport !== 'undefined' && Viewport.mode !== 'play') {
         this._lobbyTempShow = false;
-        this._root?.querySelector('.gm-hamburger')?.classList.remove('hidden');
+        this._topbar?.classList.remove('hidden');
         this._root?.classList.add('hidden');
       }
     },
@@ -635,10 +666,11 @@
       if (this._root.classList.contains('hidden') && document.body.classList.contains('standalone-game-mode')) {
         this._lobbyTempShow = true;
         this._root.classList.remove('hidden');
-        this._root.querySelector('.gm-hamburger')?.classList.add('hidden');
+        this._topbar?.classList.add('hidden');
       }
       this._menuOpen = false;
       this._dropdown.classList.add('hidden');
+      this._exitConfirm?.classList.add('hidden');
       this._activePanel = kind;
       this._panel.classList.remove('hidden');
       this._root.querySelector('.gm-hamburger')?.classList.add('active');
@@ -846,7 +878,7 @@
           if (typeof Viewport !== 'undefined' && Viewport.play) {
             const prevSkin = Viewport.play.skin || null;
             Viewport.play.skin = sk;
-            if (prevSkin?.id !== sk.id && typeof Viewport.triggerSkinTransform === 'function') {
+            if (Viewport.mode === 'play' && prevSkin?.id !== sk.id && typeof Viewport.triggerSkinTransform === 'function') {
               Viewport.triggerSkinTransform(prevSkin);
             }
           }
@@ -1016,6 +1048,7 @@
           } catch (_) {}
         }
       }
+      try { window.StandaloneGame?.syncMenuMusicVolume?.(); } catch (_) {}
     }
   };
 

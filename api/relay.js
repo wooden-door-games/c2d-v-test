@@ -221,6 +221,7 @@ module.exports = async function handler(req, res) {
 
     return sendJson(res, 200, {
       ok: true,
+      mode: creds ? 'redis' : 'memory',
       cursor: newSeq,
       messages: filterMessages(rawItems, peerId)
     });

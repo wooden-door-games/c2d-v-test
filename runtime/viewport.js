@@ -7701,8 +7701,8 @@ p.x = customPos ? customPos.x : (spawn?.x || 0);
       c.textBaseline = 'middle';
       c.fillText('E', sx, sy);
 
-      const mainText = 'Interact';
-      const subText = ' · Door';
+      const mainText = 'Действие';
+      const subText = ' · Дверь';
       c.font = '600 11px Inter, sans-serif';
       const w1 = c.measureText(mainText).width;
       c.font = '400 11px Inter, sans-serif';
@@ -7783,7 +7783,7 @@ p.x = customPos ? customPos.x : (spawn?.x || 0);
       const borderCol = isLadPrompt ? '#eab308' : '#353b4d';
 
       const isLockedByOther = !isCustomPrompt && typeof Coop !== 'undefined' && Coop.active && Coop.isPromptLockedByOther(uiPrompt.id, this._splitViewingPlayerId || Coop.activePlayerId);
-      const mainText = isLockedByOther ? `Занято (${Coop.getPromptLockOwnerName(uiPrompt.id)})` : (pr.actionText || 'Interact');
+      const mainText = isLockedByOther ? `Занято (${Coop.getPromptLockOwnerName(uiPrompt.id)})` : (pr.actionText || 'Действие');
       const subText = pr.objectText ? ` · ${pr.objectText}` : '';
 
       const slotOffsetX = (this._inSplitRender && this._splitSlotX) ? this._splitSlotX : 0;

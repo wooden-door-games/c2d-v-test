@@ -509,10 +509,14 @@
 
     async start() {
       this._closed = false;
-      await this.probe(3000);
       this.connected = true;
       this._cursor = -1;
-      await this._syncNow();
+      try {
+        await this._syncNow(true);
+      } catch (err) {
+        this.connected = false;
+        throw err;
+      }
       this._scheduleNext();
       return true;
     }
@@ -581,7 +585,7 @@
       }, delay);
     }
 
-    async _syncNow() {
+    async _syncNow(throwOnError = false) {
       if (this._closed) return;
       if (this._inFlight) {
         this._pendingFlush = true;
@@ -611,8 +615,12 @@
         let data = null;
         try { data = await res.json(); } catch (_) {}
         if (!res.ok || !data?.ok) {
-          throw new Error(data?.msg || `HTTP ${res.status}`);
+          const err = new Error(data?.msg || `HTTP ${res.status}`);
+          err.code = data?.code || (res.status === 404 ? 'NOT_DEPLOYED' : 'HTTP_ERROR');
+          err.status = res.status;
+          throw err;
         }
+        if (data.mode) this.mode = data.mode;
         this._consecutiveErrors = 0;
         if (typeof data.cursor === 'number' && data.cursor > this._cursor) {
           this._cursor = data.cursor;
@@ -630,6 +638,7 @@
         if (batch.length && !this._closed) {
           this._outQueue = batch.concat(this._outQueue).slice(-48);
         }
+        if (throwOnError) throw err;
         this._consecutiveErrors += 1;
         if (this._consecutiveErrors >= 5 && this.connected && !this._closed) {
           this.connected = false;
@@ -638,9 +647,9 @@
       } finally {
         if (timer) clearTimeout(timer);
         this._inFlight = false;
-        if (!this._closed && this.connected) {
+        if (!throwOnError && !this._closed && this.connected) {
           if (this._pendingFlush || this._outQueue.length > 0) {
-            this._syncNow();
+            this._syncNow(false);
           } else {
             this._scheduleNext();
           }
@@ -1231,9 +1240,9 @@
         peerId: this.localPlayerId,
         cryptoKey: this._cryptoKey,
         getPollIntervalMs: () => {
-          if (this.isHostFlag && this._hostPeers.size === 0) return 900;
-          if (this._hasAnyOpenDc() && (!this.isHostFlag || this._pcs.size >= this._hostPeers.size)) return 2500;
-          return 105;
+          if (this.isHostFlag && this._hostPeers.size === 0) return 1800;
+          if (this._hasAnyOpenDc() && (!this.isHostFlag || this._pcs.size >= this._hostPeers.size)) return 4000;
+          return 110;
         },
         onPacket: (msg) => this._handleWirePacket(msg),
         onDrop: (err) => {
@@ -1774,7 +1783,8 @@
       }
       if (msg.kind === 'net:pong') {
         if (typeof msg.ts === 'number') {
-          this.rttMs = Math.max(1, Math.round(performance.now() - msg.ts));
+          const sample = Math.max(1, Math.min(2000, Math.round(performance.now() - msg.ts)));
+          this.rttMs = (typeof this.rttMs === 'number') ? Math.round(this.rttMs * 0.7 + sample * 0.3) : sample;
         }
         return;
       }
@@ -1885,6 +1895,9 @@
 
     async _sendRaw(wireObj) {
       if (!wireObj.nonce) wireObj.nonce = `${this.localPlayerId}_${Date.now().toString(36)}_${randomCode(4)}`;
+      if (wireObj.kind !== 'net:ping' && wireObj.kind !== 'net:pong') {
+        this._lastNetSendTs = Date.now();
+      }
       const str = JSON.stringify(wireObj);
 
       // Fast path 1: direct WebRTC DataChannel(s)
@@ -1943,11 +1956,13 @@
         if (!this.isHostFlag) {
           this._sendRaw({ kind: 'net:ping', from: this.localPlayerId, to: 'host', ts: performance.now() });
         }
-      }, 4000);
+      }, 5000);
       this._heartbeatTimer = setInterval(() => {
         if (!this.connected) return;
+        if (this.isHostFlag && this._hostPeers.size === 0) return;
+        if (this._lastNetSendTs && (Date.now() - this._lastNetSendTs) < 3500) return;
         this._sendRaw({ kind: 'game', from: this.localPlayerId, to: '*', event: 'coop:hb', payload: { id: this.localPlayerId, ts: Date.now() } });
-      }, 3000);
+      }, 4000);
     }
 
     _scheduleReconnect() {
